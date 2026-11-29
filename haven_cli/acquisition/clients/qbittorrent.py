@@ -185,6 +185,24 @@ class QBittorrentClient(DownloadClient):
             return ClientStatus(state="queued", progress=progress)
         return ClientStatus(state="downloading", progress=progress)
 
+    async def release(self, handle: dict[str, Any]) -> None:
+        """Download-complete: stop seeding and drop the torrent entry.
+
+        Files are kept (``deleteFiles=false``) — import runs after this
+        and the pipeline's own stage waste handles the bytes later.
+        """
+        info_hash = handle.get("info_hash")
+        if not info_hash:
+            item = await self._find(handle)
+            info_hash = (item or {}).get("hash")
+        if not info_hash:
+            return
+        await self._call(
+            "POST",
+            "/api/v2/torrents/delete",
+            data={"hashes": info_hash, "deleteFiles": "false"},
+        )
+
     async def health(self) -> str:
         response = await self._call("GET", "/api/v2/app/version")
         return f"qBittorrent {response.text.strip()}"

@@ -144,6 +144,19 @@ class TransmissionClient(DownloadClient):
             progress=progress,
         )
 
+    async def release(self, handle: dict[str, Any]) -> None:
+        """Download-complete: stop seeding and drop the torrent entry.
+
+        Local data is kept (``delete-local-data=False``) — import runs
+        after this and the pipeline's own stage waste handles the bytes.
+        """
+        if not handle.get("info_hash"):
+            return
+        await self._rpc(
+            "torrent-remove",
+            {"ids": [handle["info_hash"]], "delete-local-data": False},
+        )
+
     async def health(self) -> str:
         result = await self._rpc("session-get", {"fields": ["version"]})
         return f"Transmission {result.get('version', '?')}"

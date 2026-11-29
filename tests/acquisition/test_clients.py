@@ -77,6 +77,22 @@ class TestQBittorrent:
         assert b"application/x-bittorrent" in state["added"].content
         await client.aclose()
 
+    async def test_release_deletes_torrent_but_not_files(self):
+        state: dict = {}
+        client = self._client(state)
+        old_call = client._call
+
+        async def call(method, path, **kwargs):
+            if path == "/api/v2/torrents/delete":
+                state["deleted"] = kwargs.get("data")
+                return httpx.Response(200, text="Ok.")
+            return await old_call(method, path, **kwargs)
+
+        client._call = call  # type: ignore[method-assign]
+        await client.release({"info_hash": "ab" * 20, "tag": "haven-x"})
+        assert state["deleted"] == {"hashes": "ab" * 20, "deleteFiles": "false"}
+        await client.aclose()
+
     async def test_bad_login_is_config_error(self):
         client = QBittorrentClient(
             "http://qbit:8080",
@@ -119,6 +135,12 @@ class TestTransmission:
         status = await client.status(handle)
         assert status.done and str(status.content_path) == "/data/Pack"
         assert await client.health() == "Transmission 4.0.6"
+        await client.release(handle)
+        remove = [c for c in calls if c["method"] == "torrent-remove"]
+        assert remove and remove[0]["arguments"] == {
+            "ids": ["cd" * 20],
+            "delete-local-data": False,
+        }
         await client.aclose()
 
 

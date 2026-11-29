@@ -7,6 +7,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
+- **Chemistry-rule stage waste**: every stage now deletes its byproduct
+  at the terminal point where its successor exists, instead of waiting
+  for end-of-pipeline cleanup (still state-based, never age/TTL, and
+  only when `cleanup_enabled` opted in; Tier 1 dedup inputs are never
+  touched). Download-complete removes the torrent entry and stops
+  seeding (qBittorrent/Transmission `release()`, files kept for import;
+  internal client already did this); encrypt-complete wastes the
+  original plaintext; upload-verified wastes `.encrypted`/`.meta`/
+  `.AI.json` (or the plaintext when encryption was off), and terminal
+  upload failure wastes `.encrypted`/`.meta` while keeping the original
+  for re-encrypt; repin wastes its downloaded ciphertext on every
+  outcome. The cleanup step remains as backstop.
+
+### Added
 - **Reputation-driven high replication**: raise `synapse_copies` (e.g. 15)
   to reliably reach that many distinct, 206-verified providers. Providers
   are picked by weighted-random reputation from all registered providers

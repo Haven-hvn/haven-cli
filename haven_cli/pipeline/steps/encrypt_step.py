@@ -26,6 +26,7 @@ from haven_cli.pipeline.context import EncryptionMetadata, PipelineContext
 from haven_cli.pipeline.events import EventType
 from haven_cli.pipeline.results import ErrorCategory, StepError, StepResult
 from haven_cli.pipeline.step import ConditionalStep
+from haven_cli.pipeline.waste import disposal_enabled, waste_paths
 from haven_cli.services.blockchain_network import get_network_config
 from haven_cli.services.evm_utils import normalize_haven_aol_chain
 
@@ -465,12 +466,22 @@ class EncryptStep(ConditionalStep):
                 "chain": content_gate["chain"],
             })
 
+            # Chemistry rule: encrypt-complete is the original's terminal
+            # point — analyze already consumed it and upload reads only
+            # the .encrypted product. Waste it now, not at pipeline end.
+            wasted: list[str] = []
+            if disposal_enabled(context, self._config):
+                wasted = waste_paths(
+                    [video_path], reason="encrypt-complete: original superseded by .encrypted"
+                )
+
             return StepResult.ok(
                 self.name,
                 ciphertext_hash=encryption_result.get("data_to_encrypt_hash", ""),
                 access_conditions=access_conditions,
                 chain=content_gate["chain"],
                 encrypted_path=encryption_result.get("ciphertext_path"),
+                wasted=wasted,
             )
 
         except Exception as e:

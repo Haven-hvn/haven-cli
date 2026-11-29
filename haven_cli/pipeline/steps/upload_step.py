@@ -42,6 +42,7 @@ from haven_cli.pipeline.context import (
 from haven_cli.pipeline.events import EventType
 from haven_cli.pipeline.results import ErrorCategory, StepError, StepResult
 from haven_cli.pipeline.step import ConditionalStep
+from haven_cli.pipeline.waste import disposal_enabled, waste_paths
 from haven_cli.services.blockchain_network import get_network_config
 from haven_cli.services.evm_utils import normalize_haven_aol_chain
 from haven_cli.services.foc_upload import FocUploadError, verify_foc_upload_js_result
@@ -323,7 +324,22 @@ class UploadStep(ConditionalStep):
         )
         step_error.message = error_message  # Use formatted message
         step_error.details.update(error_details)
-        
+
+        # Chemistry rule: terminal upload failure makes .encrypted/.meta
+        # waste — encrypt cannot reuse them, a rerun re-encrypts from the
+        # original (which is deliberately kept for exactly that rerun).
+        if disposal_enabled(context, self._config):
+            waste_paths(
+                [
+                    context.encrypted_video_path,
+                    context.get_step_data("encrypt", "metadata_path", None),
+                    f"{context.encrypted_video_path}.meta"
+                    if context.encrypted_video_path
+                    else None,
+                ],
+                reason="upload terminally failed: ciphertext superseded by re-encrypt",
+            )
+
         return StepResult.fail(self.name, step_error)
     
     def _is_insufficient_balance_error(self, error: Exception) -> bool:
@@ -662,6 +678,26 @@ class UploadStep(ConditionalStep):
             # Update database
             await self._update_database(video_path, result)
 
+            # Chemistry rule: upload-verified is the terminal point for
+            # every local byte — sync reads no file content, so the
+            # ciphertext (or the plaintext, when encryption was off),
+            # its .meta and the uploaded .AI.json are waste now, not at
+            # pipeline end. The cleanup step stays as backstop.
+            wasted: list[str] = []
+            if disposal_enabled(context, self._config):
+                uploaded_file = context.encrypted_video_path or video_path
+                wasted = waste_paths(
+                    [
+                        uploaded_file,
+                        context.get_step_data("encrypt", "metadata_path", None),
+                        f"{uploaded_file}.meta" if context.encrypted_video_path else None,
+                        ai_json_path
+                        if context.analysis_result and context.analysis_result.ai_json_path
+                        else None,
+                    ],
+                    reason="upload-verified: local bytes superseded by Filecoin copies",
+                )
+
             # BUG HISTORY: ``STAGE_COMPLETE`` (100%) used to be emitted inside
             # ``_upload_to_filecoin`` before this DB write, which meant the TUI
             # showed "upload 100%" for 5-30+ seconds with a still-empty CID
@@ -700,6 +736,7 @@ class UploadStep(ConditionalStep):
                 transaction_hash=result.transaction_hash,
                 vlm_json_cid=result.vlm_json_cid,
                 cid=result.root_cid,  # Alias for convenience
+                wasted=wasted,
             )
             
         except Exception as e:

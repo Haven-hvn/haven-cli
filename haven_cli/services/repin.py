@@ -314,6 +314,27 @@ async def repin(
         )
 
     downloaded = output_dir / _REPIN_FILE_NAME
+    try:
+        return await _repin_downloaded(resolved, downloaded, result, downloader, uploader, status_probe, publisher)
+    finally:
+        # Chemistry rule: once downloaded, the local ciphertext is a
+        # byproduct — the product is the provider copy, and the bytes
+        # are re-downloadable by piece CID. Waste it on every outcome.
+        try:
+            downloaded.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Could not remove repin waste %s: %s", downloaded, exc)
+
+
+async def _repin_downloaded(
+    resolved: RepinTarget,
+    downloaded: Path,
+    result: RepinResult,
+    downloader: Callable[[str, str], Any],
+    uploader: Callable[[str], Any],
+    status_probe: Callable[[str, str | None], Any],
+    publisher: Callable[[RepinTarget, str, str], Any],
+) -> RepinResult:
     await _maybe_await(downloader(resolved.piece_cid, str(downloaded)))
     if not downloaded.exists() or downloaded.stat().st_size == 0:
         return RepinResult(target=resolved, error=f"download produced no bytes: {downloaded}")
