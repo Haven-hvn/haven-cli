@@ -2,7 +2,7 @@
 
 Tracks pull/commit/206/upload-throughput/health outcomes per registered
 PDP provider in SQLite, recency-weighted, with quarantine on failure
-(exponential backoff 1h -> 24h -> 7d). Providers are picked by
+(backoff 24h -> 7d -> 30d per consecutive failure). Providers are picked by
 weighted-random draw over non-quarantined providers; ~10% of picks
 explore unknown or quarantine-expired providers so the pool keeps
 growing. Unknown providers score neutral (0.5).
@@ -23,7 +23,7 @@ from pathlib import Path
 
 NEUTRAL_SCORE = 0.5
 EXPLORATION_RATE = 0.10
-QUARANTINE_BACKOFF_SECONDS = (3600, 86400, 7 * 86400)
+QUARANTINE_BACKOFF_SECONDS = (24 * 3600, 7 * 86400, 30 * 86400)
 # Counts decay toward neutral with a 30-day half-life.
 _HALF_LIFE_SECONDS = 30 * 86400
 
