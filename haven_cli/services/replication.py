@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import random
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -24,9 +25,11 @@ from typing import Any
 
 from haven_cli.services.reputation import ReputationStore
 
+logger = logging.getLogger(__name__)
+
 
 class MinCopiesNotMet(RuntimeError):
-    """Committed copies fell below ``synapse_min_copies``; fail early."""
+    """No copy committed at all; there is no seed to accept, even degraded."""
 
 
 def metadata_signature(metadata: dict[str, Any] | None) -> str:
@@ -86,9 +89,12 @@ async def top_up_replication(
 ) -> ReplicationResult:
     """Top up ``initial_copies`` to ``target`` range-capable copies.
 
-    Raises MinCopiesNotMet when committed distinct providers stay below
-    ``min_copies``. Otherwise returns a result flagged ``degraded`` when
-    retries exhaust below target.
+    Raises MinCopiesNotMet only when no copy committed at all. Below
+    ``min_copies`` but with at least one commit, returns a result flagged
+    ``degraded``: eager quarantine keeps the eligible pool small, so a
+    thin seed is accepted rather than failing the upload. Reputation
+    outcomes are recorded as copies commit/fail, here at upload time --
+    never deferred to CID persistence or the Arkiv sync.
     """
     result = ReplicationResult(target_copies=target, copies=list(initial_copies))
     for copy in result.copies:
@@ -132,12 +138,18 @@ async def top_up_replication(
                 result.failed_providers.append(pid)
                 store.record_outcome(pid, success=False)
 
-    if result.committed_copies < min_copies:
+    if result.committed_copies == 0:
         raise MinCopiesNotMet(
-            f"only {result.committed_copies} committed copies, "
+            f"only 0 committed copies, "
             f"below synapse_min_copies={min_copies} "
             f"(failedProviders={result.failed_providers})"
         )
+    if result.committed_copies < min_copies:
+        logger.warning(
+            "Replication below synapse_min_copies: %s committed copies, "
+            "below synapse_min_copies=%s (failedProviders=%s); "
+            "accepting degraded seed",
+            result.committed_copies, min_copies, result.failed_providers)
     return result
 
 

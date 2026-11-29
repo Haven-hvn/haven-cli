@@ -79,6 +79,26 @@ async def test_below_min_copies_fails_early(store):
 
 
 @pytest.mark.asyncio
+async def test_below_min_copies_with_a_commit_returns_degraded(store):
+    """1+ committed copies is a thin seed, not a failure.
+
+    Eager quarantine shrinks the eligible pool, so falling below
+    synapse_min_copies must warn-and-continue (degraded), and the
+    outcomes are still recorded to reputation immediately.
+    """
+    calls = []
+    result = await top_up_replication(
+        initial_copies=[_copy(1)], target=3, min_copies=2,
+        candidates=[1, 2], store=store,
+        upload_batch=_batch(calls, lambda pid: None),
+        piece_cid="bafkzcibx", rng=random.Random(0))
+    assert result.committed_copies == 1
+    assert result.degraded is True
+    assert store.live_range_capable_count("bafkzcibx") == 1
+    assert store.is_quarantined(2)
+
+
+@pytest.mark.asyncio
 async def test_exhausted_retries_report_degraded_and_failed(store):
     async def upload_batch(pids):
         raise RuntimeError("providers down")

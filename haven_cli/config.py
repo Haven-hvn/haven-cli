@@ -194,8 +194,9 @@ class PipelineConfig:
     # ``synapse_copies`` distinct, 206-verified providers chosen by
     # reputation from all registered providers. Defaults are 1/1 so the
     # top-up loop does nothing unless an operator raises copies for
-    # faster retrieval. ``synapse_min_copies`` is the committed floor:
-    # the upload step proceeds at >= min and fails early below it.
+    # faster retrieval. ``synapse_min_copies`` is the degraded-warning
+    # threshold: below it (but with >= 1 commit) the upload proceeds as
+    # a degraded seed; only zero committed copies fails the upload.
     # Provider lists are manual overrides only; empty = reputation pick.
     synapse_copies: int = 1
     synapse_min_copies: int = 1

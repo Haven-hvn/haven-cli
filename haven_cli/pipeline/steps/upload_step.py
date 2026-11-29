@@ -615,8 +615,39 @@ class UploadStep(ConditionalStep):
                     video_path,
                 )
 
+            # Surface degraded replication the same way as foc_retrievable.
+            replication_degraded = upload_result.get("replication_degraded")
+            context.set_step_data(
+                "upload", "replication_degraded", replication_degraded)
+            if replication_degraded:
+                logger.warning(
+                    "Replication degraded for %s: %s/%s range-capable copies",
+                    video_path,
+                    upload_result.get("range_capable_copy_count"),
+                    upload_result.get("target_copies"),
+                )
+
+            # Persist the CID now, before any Arkiv work: root_cid is the
+            # upload-completed signal, so the record must be durable the
+            # moment we have it. Reputation was already recorded during
+            # the upload/top-up itself, not here.
+            result = UploadResult(
+                video_path=video_path,
+                root_cid=upload_result.get("root_cid", ""),
+                piece_cid=upload_result.get("piece_cid", ""),
+                transaction_hash=upload_result.get("transaction_hash", ""),
+                filecoin_data_set_id=upload_result.get("filecoin_data_set_id"),
+                filecoin_uploaded_at=upload_result.get("filecoin_uploaded_at"),
+                filecoin_service_provider=upload_result.get("filecoin_service_provider"),
+                encryption_metadata=context.encryption_metadata,
+                vlm_json_cid=None,
+            )
+            context.upload_result = result
+            await self._update_database(video_path, result)
+
             # Upload VLM AI.json file if available
             vlm_json_cid = None
+            ai_json_path = None
             if context.analysis_result and context.analysis_result.ai_json_path:
                 ai_json_path = context.analysis_result.ai_json_path
                 if os.path.exists(ai_json_path):
@@ -629,6 +660,8 @@ class UploadStep(ConditionalStep):
                         )
                         vlm_json_cid = vlm_json_result.get("root_cid")
                         logger.info(f"VLM AI.json uploaded with CID: {vlm_json_cid}")
+                        result.vlm_json_cid = vlm_json_cid
+                        await self._update_database(video_path, result)
                     except Exception as e:
                         # Log but don't fail - video upload succeeded
                         logger.warning(f"Failed to upload VLM AI.json file: {e}")
@@ -651,32 +684,16 @@ class UploadStep(ConditionalStep):
                     cid_encryption_metadata = CidEncryptionMetadata(gate=cid_gate)
                     logger.info(f"CID encrypted for Arkiv sync")
                 except Exception as e:
-                    raise RuntimeError(f"Failed to encrypt CID for Arkiv sync: {e}") from e
-            
-            # Create upload result
-            result = UploadResult(
-                video_path=video_path,
-                root_cid=upload_result.get("root_cid", ""),
-                piece_cid=upload_result.get("piece_cid", ""),
-                transaction_hash=upload_result.get("transaction_hash", ""),
-                filecoin_data_set_id=upload_result.get("filecoin_data_set_id"),
-                filecoin_uploaded_at=upload_result.get("filecoin_uploaded_at"),
-                filecoin_service_provider=upload_result.get("filecoin_service_provider"),
-                encryption_metadata=context.encryption_metadata,
-                vlm_json_cid=vlm_json_cid,
-            )
-            
-            # Store in context
-            context.upload_result = result
-            
+                    # Log but don't fail: the CID is already persisted
+                    # above, and Arkiv sync proceeds without an encrypted
+                    # CID rather than stranding a completed upload.
+                    logger.warning(f"Failed to encrypt CID for Arkiv sync: {e}")
+
             # Store CID encryption metadata for Arkiv sync
             if cid_encryption_metadata:
                 context.cid_encryption_metadata = cid_encryption_metadata
             if cid_encryption_result:
                 context.encrypted_cid = cid_encryption_result.get("encryptedCid")
-            
-            # Update database
-            await self._update_database(video_path, result)
 
             # Chemistry rule: upload-verified is the terminal point for
             # every local byte — sync reads no file content, so the

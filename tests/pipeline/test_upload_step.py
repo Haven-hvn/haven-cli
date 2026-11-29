@@ -415,6 +415,41 @@ class TestUploadStepProcess:
         assert context.upload_result.root_cid == "bafybeigtest123"
     
     @pytest.mark.asyncio
+    async def test_process_encrypt_cid_failure_nonfatal_and_cid_persisted_first(self, tmp_path):
+        """CID is persisted before Arkiv CID-encryption; its failure is non-fatal."""
+        step = UploadStep()
+        video_file = tmp_path / "test.mp4"
+        video_file.write_bytes(b"test content")
+        context = PipelineContext(
+            source_path=video_file,
+            options={},
+            encryption_metadata=EncryptionMetadata(gate={"chain": "BaseMainnet"}),
+        )
+        mock_bridge = MagicMock()
+        mock_bridge.on_notification = MagicMock(return_value=MagicMock())
+        manager = MagicMock()
+        manager.attach_mock(AsyncMock(return_value={
+            "root_cid": "bafybeigtest123", "piece_cid": PIECE,
+            "replication_degraded": True,
+            "range_capable_copy_count": 1, "target_copies": 3,
+        }), "_upload_to_filecoin")
+        manager.attach_mock(
+            AsyncMock(side_effect=RuntimeError("encrypt boom")), "_encrypt_cid")
+        manager.attach_mock(AsyncMock(), "_update_database")
+
+        with patch.object(step, "_get_js_bridge", AsyncMock(return_value=mock_bridge)):
+            with patch.object(step, "_upload_to_filecoin", manager._upload_to_filecoin):
+                with patch.object(step, "_encrypt_cid", manager._encrypt_cid):
+                    with patch.object(step, "_update_database", manager._update_database):
+                        result = await step.process(context)
+
+        assert result.success is True
+        assert context.upload_result.root_cid == "bafybeigtest123"
+        assert context.get_step_data("upload", "replication_degraded", None) is True
+        calls = [c[0] for c in manager.mock_calls]
+        assert calls.index("_update_database") < calls.index("_encrypt_cid")
+
+    @pytest.mark.asyncio
     async def test_process_transient_error_retry(self, tmp_path):
         """Test retry on transient error."""
         step = UploadStep()
@@ -715,6 +750,43 @@ class TestHighReplicationTopUp:
             with pytest.raises(RuntimeError, match="synapse_min_copies"):
                 await step._upload_to_filecoin(
                     str(video_file), config, None, on_progress)
+
+    @pytest.mark.asyncio
+    async def test_below_min_copies_with_one_commit_succeeds_degraded(self, tmp_path):
+        """1 committed copy below synapse_min_copies=2: degraded, not failed."""
+        step = UploadStep(config={"network_mode": "testnet"})
+        video_file = tmp_path / "test.mp4"
+        video_file.write_bytes(b"test video content")
+
+        async def fake_js(method, params=None, **kwargs):
+            if method == "synapse.connect":
+                return None
+            if method == "synapse.listProviders":
+                return {"providers": [{"providerId": "1", "reachable": True}]}
+            if method == "synapse.upload":
+                return {**FOC_UPLOAD_RESULT, "complete": True, "copies": [
+                    {"providerId": "1", "dataSetId": "42", "rangeCapable": True}]}
+            if method == "synapse.verifyPieceRetrieval":
+                return {"retrievable": True}
+            raise AssertionError(f"unexpected method {method}")
+
+        config = {
+            "data_set_id": 1, "wait_for_deal": False,
+            "synapse_copies": 3, "synapse_min_copies": 2,
+            "synapse_provider_ids": [], "synapse_exclude_provider_ids": [],
+            "reputation_db_path": str(tmp_path / "reputation.db"),
+        }
+
+        async def on_progress(stage, percent, bytes_uploaded=0, total_bytes=0):
+            return None
+
+        with patch.object(step, "_js_call_with_retry", AsyncMock(side_effect=fake_js)):
+            result = await step._upload_to_filecoin(
+                str(video_file), config, None, on_progress)
+
+        assert result["committed_copies"] == 1
+        assert result["replication_degraded"] is True
+        assert result["root_cid"] == FOC_UPLOAD_RESULT["cid"]
 
     @pytest.mark.asyncio
     async def test_initial_failed_providers_recorded_and_quarantined(self, tmp_path):
