@@ -1,8 +1,13 @@
 """
 Filecoin Onchain Cloud (FOC) upload verification for haven-cli.
 
-Ensures executeUpload committed the piece (complete + copies) before the
-pipeline marks an upload as successful.
+Success is retrievability, not SDK bookkeeping: ``complete`` in the JS
+result is arithmetic (committed copies == requested target), so a run
+that committed fewer copies than target is a degraded success, not a
+failure. An upload is proven when it has a valid piece CID, a known
+IPFS (root) CID, and at least one 206-range-capable committed copy --
+the same evidence the reputation/health machinery uses. Only the
+absence of that evidence fails the upload.
 """
 
 from __future__ import annotations
@@ -34,6 +39,9 @@ class FocUploadVerification:
     committed_copies: int = 0
     failed_providers: tuple[str, ...] = ()
     degraded: bool = False
+    ipfs_cid: str = ""
+    outcome: str = "proven"  # proven | degraded (failed raises)
+    min_copies: int = 1
 
 
 def _copy_count(copies: Sequence[object] | None) -> int:
@@ -50,12 +58,21 @@ def verify_foc_upload_js_result(
     result: Mapping[str, Any],
     *,
     context: str = "Filecoin upload",
+    min_copies: int = 1,
 ) -> FocUploadVerification:
     """
-    Validate JS ``synapse.upload`` payload proves an on-chain FOC commit.
+    Validate JS ``synapse.upload`` payload proves the piece retrievable.
+
+    ``complete=false`` alone never raises: with at least one
+    range-capable (HTTP 206) copy committed and both CIDs known, the
+    content is retrievable and the upload succeeds (flagged degraded
+    when below target). Legacy single-copy results carry no range
+    verdict per copy; one committed copy suffices there, with live
+    retrievability polled separately by the caller.
 
     Raises:
-        FocUploadError: If ``complete`` is false or ``copies`` is empty.
+        FocUploadError: If the piece CID is invalid, the IPFS CID is
+            unknown, or no copy proves retrievability.
     """
     piece_raw = result.get("pieceCid") or result.get("piece_cid") or result.get("dealId")
     piece_cid = str(piece_raw or "").strip()
@@ -66,11 +83,12 @@ def verify_foc_upload_js_result(
         )
 
     complete = bool(result.get("complete"))
-    if not complete:
-        failed = result.get("failedAttempts") or []
+
+    ipfs_cid = str(result.get("cid") or result.get("rootCid") or "").strip()
+    if not ipfs_cid:
         raise FocUploadError(
-            f"{context}: FOC upload incomplete (complete=false, "
-            f"failedAttempts={len(failed) if isinstance(failed, list) else '?'})"
+            f"{context}: upload result missing IPFS cid -- without the "
+            f"known root CID there is nothing for Arkiv sync to publish"
         )
 
     copies_raw = result.get("copies")
@@ -85,11 +103,35 @@ def verify_foc_upload_js_result(
     if not copies:
         raise FocUploadError(f"{context}: FOC copies list contained no valid copy objects")
 
+    # Retrievability evidence: a copy counts only if it proved HTTP
+    # 206 range service. When the payload reports an aggregate count
+    # (post top-up merge), trust the larger of reported/derived.
+    derived_range = sum(1 for c in copies if c.get("rangeCapable") is True)
+    range_capable = max(derived_range, _int_or(result.get("rangeCapableCopyCount"), 0)
+                         if result.get("rangeCapableCopyCount") is not None else derived_range)
+    target = _int_or(result.get("targetCopies"), 0)
+    multi_copy = target > 1 or len(copies) > 1 or result.get("rangeCapableCopyCount") is not None
+    # Legacy single-copy payloads carry no per-copy range verdict; the
+    # committed copy itself is the evidence (live probe follows in caller).
+    effective_range = range_capable if multi_copy else max(range_capable, len(copies))
+    # Hard floor is one proven copy (replication.py: a thin seed is
+    # accepted degraded rather than failed); min_copies only marks
+    # the degraded threshold below.
+    floor = 1
+    if effective_range < floor:
+        failed = result.get("failedAttempts") or []
+        raise FocUploadError(
+            f"{context}: FOC upload not retrievable -- {effective_range} "
+            f"206-range-capable copies, below floor of {floor} "
+            f"(complete={complete}, copies={len(copies)}, "
+            f"failedAttempts={len(failed) if isinstance(failed, list) else '?'})"
+        )
+
     primary = _primary_copy(copies)
     data_set_id = str(
         result.get("dataSetId")
-        or primary.get("dataSetId")
-        or primary.get("data_set_id")
+        or next((c.get("dataSetId") or c.get("data_set_id") for c in copies
+                 if c.get("dataSetId") or c.get("data_set_id")), "")
         or ""
     ).strip()
     service_provider = str(
@@ -104,9 +146,13 @@ def verify_foc_upload_js_result(
     if not data_set_id:
         raise FocUploadError(f"{context}: upload result missing dataSetId from FOC copies")
 
+    degraded = bool(result.get("degraded", False)) or not complete or (
+        target > 0 and effective_range < target) or (
+        effective_range < max(1, int(min_copies or 1)))
     return FocUploadVerification(
         piece_cid=piece_cid,
-        complete=True,
+        complete=complete,
+        ipfs_cid=ipfs_cid,
         copy_count=_copy_count(copies),
         data_set_id=data_set_id,
         service_provider=service_provider,
@@ -116,10 +162,7 @@ def verify_foc_upload_js_result(
             result.get("distinctProviderCount"),
             len({str(c.get("providerId") or "") for c in copies}),
         ),
-        range_capable_copy_count=_int_or(
-            result.get("rangeCapableCopyCount"),
-            sum(1 for c in copies if c.get("rangeCapable") is True),
-        ),
+        range_capable_copy_count=effective_range,
         target_copies=_int_or(result.get("targetCopies"), _copy_count(copies)),
         committed_copies=_int_or(
             result.get("committedCopies"),
@@ -128,7 +171,9 @@ def verify_foc_upload_js_result(
         failed_providers=tuple(
             str(p) for p in (result.get("failedProviders") or [])
         ),
-        degraded=bool(result.get("degraded", False)),
+        degraded=degraded,
+        outcome="degraded" if degraded else "proven",
+        min_copies=floor,
     )
 
 

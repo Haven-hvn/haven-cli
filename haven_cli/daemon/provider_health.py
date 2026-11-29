@@ -280,6 +280,16 @@ async def provider_health_loop(
         await asyncio.sleep(initial_delay)
 
     while stop_event is None or not stop_event.is_set():
+        # Resolve stuck upload jobs from copies-table evidence first:
+        # a stale 'uploading' job blocks the JS health check itself.
+        if deps.reputation_store is not None:
+            try:
+                from haven_cli.services.reconcile import reconcile_stuck_upload_jobs
+                reconcile_stuck_upload_jobs(
+                    store=deps.reputation_store,
+                    target=max(1, deps.target_copies))
+            except Exception as exc:  # never kill the health loop
+                logger.error("Upload reconcile failed: %s", exc)
         status = await run_provider_health_check(deps)
         log_health(status)
         if stop_event is not None:

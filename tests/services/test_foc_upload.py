@@ -24,13 +24,48 @@ class TestVerifyFocUploadJsResult:
         assert foc.data_set_id == "99"
         assert foc.catalog_owner == OWNER
 
-    def test_rejects_incomplete_upload(self) -> None:
-        with pytest.raises(FocUploadError, match="incomplete"):
+    def test_incomplete_but_retrievable_is_degraded_success(self) -> None:
+        # complete=false is SDK arithmetic (copies < target); a
+        # 206-verified copy + known IPFS cid means retrievable, so the
+        # upload succeeds degraded and may proceed to Arkiv sync.
+        foc = verify_foc_upload_js_result(
+            {
+                "cid": "bafybeigtest",
+                "pieceCid": PIECE,
+                "complete": False,
+                "targetCopies": 15,
+                "copies": [
+                    {"dataSetId": "1", "providerId": "2", "rangeCapable": True},
+                    {"dataSetId": "2", "providerId": "9", "rangeCapable": True},
+                ],
+            }
+        )
+        assert foc.complete is False
+        assert foc.degraded is True
+        assert foc.ipfs_cid == "bafybeigtest"
+        assert foc.range_capable_copy_count == 2
+
+    def test_rejects_incomplete_without_range_capable_copy(self) -> None:
+        with pytest.raises(FocUploadError, match="not retrievable"):
+            verify_foc_upload_js_result(
+                {
+                    "cid": "bafybeigtest",
+                    "pieceCid": PIECE,
+                    "complete": False,
+                    "targetCopies": 15,
+                    "copies": [
+                        {"dataSetId": "1", "providerId": "2", "rangeCapable": False},
+                    ],
+                }
+            )
+
+    def test_rejects_missing_ipfs_cid(self) -> None:
+        with pytest.raises(FocUploadError, match="missing IPFS cid"):
             verify_foc_upload_js_result(
                 {
                     "pieceCid": PIECE,
-                    "complete": False,
-                    "copies": [{"dataSetId": "1"}],
+                    "complete": True,
+                    "copies": [{"dataSetId": "1", "rangeCapable": True}],
                 }
             )
 
@@ -39,7 +74,7 @@ class TestVerifyFocUploadJsResult:
             verify_foc_upload_js_result(
                 {
                     "pieceCid": PIECE,
-                    "complete": True,
+                    "cid": "bafybeigtest", "complete": True,
                     "copies": [],
                 }
             )
@@ -48,6 +83,7 @@ class TestVerifyFocUploadJsResult:
         with pytest.raises(FocUploadError, match="invalid pieceCid"):
             verify_foc_upload_js_result(
                 {
+                    "cid": "bafybeigtest",
                     "complete": True,
                     "copies": [{"dataSetId": "1"}],
                 }
@@ -61,7 +97,7 @@ def test_multi_source_counts_reported_and_derived():
         {"providerId": "2", "dataSetId": "1", "rangeCapable": True},
         {"providerId": "9", "dataSetId": "2", "rangeCapable": False},
     ]
-    base = {"pieceCid": "bafkzcibexample", "complete": True, "copies": copies}
+    base = {"cid": "bafybeigtest", "pieceCid": "bafkzcibexample", "complete": True, "copies": copies}
     derived = verify_foc_upload_js_result(base)
     assert derived.distinct_provider_count == 2
     assert derived.range_capable_copy_count == 1
@@ -75,7 +111,7 @@ def test_replication_fields_reported():
     from haven_cli.services.foc_upload import verify_foc_upload_js_result
 
     result = verify_foc_upload_js_result({
-        "pieceCid": "bafkzcibexample", "complete": True,
+        "cid": "bafybeigtest", "pieceCid": "bafkzcibexample", "complete": True,
         "copies": [{"providerId": "2", "dataSetId": "1", "rangeCapable": True}],
         "targetCopies": 15, "committedCopies": 12,
         "failedProviders": ["4", "5"], "degraded": True,
@@ -84,3 +120,23 @@ def test_replication_fields_reported():
     assert result.committed_copies == 12
     assert result.failed_providers == ("4", "5")
     assert result.degraded is True
+
+
+def test_below_min_copies_is_degraded_not_failed():
+    # Existing replication contract: >=1 proven copy is an accepted
+    # thin seed; min_copies marks degradation, it is not a hard floor.
+    foc = verify_foc_upload_js_result(
+        {"cid": "bafy1", "pieceCid": PIECE, "complete": False,
+         "targetCopies": 15,
+         "copies": [{"dataSetId": "1", "providerId": "2", "rangeCapable": True}]},
+        min_copies=5)
+    assert foc.outcome == "degraded"
+
+
+def test_outcome_proven_at_target():
+    foc = verify_foc_upload_js_result(
+        {"cid": "bafy1", "pieceCid": PIECE, "complete": True, "targetCopies": 2,
+         "copies": [{"dataSetId": "1", "providerId": "2", "rangeCapable": True},
+                    {"dataSetId": "2", "providerId": "9", "rangeCapable": True}]},
+        min_copies=1)
+    assert foc.outcome == "proven" and foc.degraded is False

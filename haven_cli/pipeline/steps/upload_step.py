@@ -613,6 +613,8 @@ class UploadStep(ConditionalStep):
 
             # Item 9: persist the provider-health verdict per video so the
             # result is observable (step data + log) rather than assumed.
+            context.set_step_data("upload", "upload_outcome",
+                                  upload_result.get("upload_outcome"))
             foc_retrievable = upload_result.get("foc_retrievable")
             context.set_step_data("upload", "foc_retrievable", foc_retrievable)
             if foc_retrievable is False:
@@ -1234,10 +1236,17 @@ class UploadStep(ConditionalStep):
         )
 
         try:
-            foc = verify_foc_upload_js_result(result, context="Filecoin video upload")
+            foc = verify_foc_upload_js_result(result, context="Filecoin video upload", min_copies=min_copies)
         except FocUploadError as exc:
             raise RuntimeError(str(exc)) from exc
 
+        if foc.degraded:
+            logger.warning(
+                "FOC upload degraded but retrievable: %s/%s range-capable "
+                "copies (complete=%s); accepting as uploaded and "
+                "continuing to Arkiv sync with IPFS cid %s",
+                foc.range_capable_copy_count, foc.target_copies or foc.copy_count,
+                foc.complete, foc.ipfs_cid)
         logger.info(
             "FOC commit verified: piece_cid=%s copies=%s data_set_id=%s provider=%s owner=%s",
             foc.piece_cid,
@@ -1346,7 +1355,7 @@ class UploadStep(ConditionalStep):
         uploaded_at = datetime.now(timezone.utc)
 
         return {
-            "root_cid": result["cid"],
+            "root_cid": foc.ipfs_cid,
             "piece_cid": foc.piece_cid,
             "deal_id": foc.piece_cid,
             "transaction_hash": result.get("txHash", ""),
@@ -1361,6 +1370,9 @@ class UploadStep(ConditionalStep):
             "replication_degraded": foc.degraded,
             # Item 9: provider-health verdict, persisted per video below.
             "foc_retrievable": retrievability_confirmed,
+            # Tri-state: proven | degraded. Both proceed to Arkiv;
+            # below-floor raised above and never reaches here.
+            "upload_outcome": foc.outcome,
         }
     
     async def _upload_vlm_json(
@@ -1414,7 +1426,7 @@ class UploadStep(ConditionalStep):
         logger.info(f"VLM AI.json upload complete. CID: {result.get('cid', '')}")
         
         return {
-            "root_cid": result["cid"],
+            "root_cid": foc.ipfs_cid,
             "piece_cid": result.get("pieceCid") or result.get("dealId", ""),
             "deal_id": result.get("dealId", ""),
             "transaction_hash": result.get("txHash", ""),
