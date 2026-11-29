@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Removed
+- **TUI**: removed the broken Terminal User Interface — the `haven_tui`
+  package, `haven_cli/tui`, the `haven tui` command, the `haven-tui`
+  entry point/launcher, the `[tui]` extra (textual, plotille, tomli) and
+  its tests. The download progress tracker used by the YouTube and
+  BitTorrent plugins moved to `haven_cli.services.download_tracker`.
+
 ### Added
 - **Chemistry-rule stage waste**: every stage now deletes its byproduct
   at the terminal point where its successor exists, instead of waiting

@@ -1,20 +1,8 @@
-"""Regression tests for the event payload ↔ TUI handler contract.
+"""Regression tests for the pipeline event payload contract.
 
-The TUI's ``StateManager`` (``haven_tui/core/state_manager.py``) handles
-pipeline events by keying on ``video_id`` in the payload.  Every handler
-in that file starts with::
-
-    video_id = payload.get('video_id')
-    if not video_id:
-        return
-
-This means *any* event emitted without a ``video_id`` is silently dropped
-on the event path — the TUI then only catches up on the next ~2s polling
-tick, which manifests as "completion ticks only appear after pressing r"
-type symptoms.
-
-These tests lock the contract: every emit site that the TUI subscribes
-to must include ``video_id`` in its payload.  See:
+Event consumers (the cross-process event sink, speed history sampler,
+etc.) key on ``video_id`` in the payload.  These tests lock the contract:
+every emit site for the events below must include ``video_id``.  See:
     - ``haven_cli/pipeline/manager.py``  (PIPELINE_STARTED/COMPLETE/FAILED)
     - ``haven_cli/pipeline/step.py``     (STEP_COMPLETE/FAILED/SKIPPED)
     - ``haven_cli/pipeline/steps/upload_step.py``  (UPLOAD_COMPLETE)
@@ -23,10 +11,9 @@ to must include ``video_id`` in its payload.  See:
     - ``haven_cli/pipeline/steps/encrypt_step.py`` (ENCRYPT_COMPLETE)
     - ``haven_cli/pipeline/steps/ingest_step.py``  (VIDEO_INGESTED)
 
-If you're adding a new ``_emit_event(EventType.*_COMPLETE, ...)`` (or
-any other event that ``StateManager`` subscribes to) and this test fails,
-add ``"video_id": context.video_id`` to your payload — do **not** weaken
-the test.
+If you're adding a new ``_emit_event(EventType.*_COMPLETE, ...)`` and this
+test fails, add ``"video_id": context.video_id`` to your payload — do
+**not** weaken the test.
 """
 
 from __future__ import annotations
@@ -40,18 +27,7 @@ import pytest
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
-# ---------------------------------------------------------------------------
-# Event types whose handlers in ``StateManager`` require ``video_id``.
-#
-# Keep this in sync with the ``subscribe`` block in
-# ``haven_tui/core/state_manager.py`` (~line 564).  The handlers that bail
-# on missing ``video_id`` are:
-#   _on_download_progress, _on_upload_progress, _on_encrypt_progress,
-#   _on_encrypt_complete, _on_upload_complete, _on_sync_complete,
-#   _on_analysis_complete, _on_pipeline_complete, _on_stage_complete,
-#   _on_pipeline_failed, _on_step_failed, _on_pipeline_started,
-#   _on_video_ingested, _on_step_skipped.
-# ---------------------------------------------------------------------------
+# Event types whose payloads must carry ``video_id``.
 REQUIRED_VIDEO_ID_EVENTS: Set[str] = {
     "DOWNLOAD_PROGRESS",
     "UPLOAD_PROGRESS",
@@ -69,7 +45,7 @@ REQUIRED_VIDEO_ID_EVENTS: Set[str] = {
     "VIDEO_INGESTED",
 }
 
-# Files that emit events the TUI listens to.  Every ``_emit_event`` call
+# Files that emit the events above.  Every ``_emit_event`` call
 # in these files whose first arg is one of REQUIRED_VIDEO_ID_EVENTS must
 # include a ``video_id`` key in its payload dict literal.
 EMIT_FILES: List[pathlib.Path] = [
@@ -140,14 +116,13 @@ def _collect_emit_sites(path: pathlib.Path) -> Iterable[Tuple[int, str, Set[str]
 
 
 @pytest.mark.parametrize("path", EMIT_FILES, ids=lambda p: p.name)
-def test_emit_sites_include_video_id_for_tui_events(path: pathlib.Path) -> None:
-    """Every ``_emit_event`` for a TUI-subscribed event must include video_id.
+def test_emit_sites_include_video_id(path: pathlib.Path) -> None:
+    """Every ``_emit_event`` for a contract event must include video_id.
 
-    The TUI's ``StateManager`` silently drops events without ``video_id``
-    (see module docstring).  This test walks the AST of each pipeline file
-    and asserts that every ``_emit_event(EventType.X, ctx, {...})`` call
-    where ``X`` is a TUI-subscribed event has a ``"video_id"`` key in its
-    payload literal.
+    Walks the AST of each pipeline file and asserts that every
+    ``_emit_event(EventType.X, ctx, {...})`` call where ``X`` is in
+    ``REQUIRED_VIDEO_ID_EVENTS`` has a ``"video_id"`` key in its payload
+    literal.
     """
     failures: List[str] = []
     for lineno, event_name, keys in _collect_emit_sites(path):
@@ -163,51 +138,7 @@ def test_emit_sites_include_video_id_for_tui_events(path: pathlib.Path) -> None:
             )
 
     assert not failures, (
-        "TUI event contract violation — the following emit sites must add "
-        '`"video_id": context.video_id` to their payload, otherwise '
-        "haven_tui/core/state_manager.py silently drops the event and the "
-        "TUI only catches up on the next ~2s poll:\n  - "
+        "Event contract violation — the following emit sites must add "
+        '`"video_id": context.video_id` to their payload:\n  - '
         + "\n  - ".join(failures)
-    )
-
-
-# ---------------------------------------------------------------------------
-# Canonical payload key audit for the event_log view.
-#
-# The event_log view formats event payloads for the TUI's scrollback panel.
-# After the canonical-key migration the payload uses ``progress_percent``,
-# not the legacy ``progress`` field.  If the view reads the wrong key it
-# silently shows ``0.0%`` for every encrypt/upload progress event.
-# ---------------------------------------------------------------------------
-
-
-def test_event_log_view_uses_progress_percent_for_encrypt_upload() -> None:
-    """``event_log.py`` must read ``progress_percent`` for ENCRYPT/UPLOAD.
-
-    Regression for the bug where ``p.get("progress", 0)`` was used for
-    ENCRYPT_PROGRESS and UPLOAD_PROGRESS rows — these payloads never carry
-    a ``progress`` key (the canonical name is ``progress_percent``), so the
-    event log always rendered ``0.0%`` for every encrypt/upload event.
-    """
-    path = REPO_ROOT / "haven_tui" / "ui" / "views" / "event_log.py"
-    src = path.read_text()
-
-    # The two specific call sites we care about live inside the
-    # ENCRYPT_PROGRESS / UPLOAD_PROGRESS branches.  We do a substring check
-    # on the relevant lines rather than a full AST traversal because the
-    # surrounding context is stable and the test should fail loudly if a
-    # future refactor accidentally re-introduces the legacy key.
-    assert 'p.get("progress_percent"' in src, (
-        "event_log.py no longer reads `progress_percent` — the canonical "
-        "progress key.  See haven_tui/ui/views/event_log.py "
-        "_format_event_message for the ENCRYPT_PROGRESS / UPLOAD_PROGRESS "
-        "branches."
-    )
-    # Make sure the legacy ``p.get("progress", ...)`` pattern is gone from
-    # the encrypt/upload branches.  We grep the whole file because the two
-    # branches are right next to each other in the source.
-    assert 'p.get("progress", 0)' not in src, (
-        "event_log.py still uses the legacy `progress` payload key in at "
-        "least one branch.  Replace it with `progress_percent`; the legacy "
-        "key is no longer produced by haven_cli pipeline steps."
     )

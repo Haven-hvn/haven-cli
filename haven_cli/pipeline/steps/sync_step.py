@@ -189,9 +189,8 @@ class SyncStep(ConditionalStep):
             
             # Emit sync complete event.
             #
-            # ``video_id`` is REQUIRED by ``_on_sync_complete`` in the TUI's
-            # StateManager (haven_tui/core/state_manager.py:1085); omitting
-            # it makes the sync ✅ tick never appear on the event path.
+            # ``video_id`` is REQUIRED by event consumers (see
+            # tests/pipeline/test_event_payload_contract.py).
             await self._emit_event(EventType.SYNC_COMPLETE, context, {
                 "video_id": context.video_id,
                 "video_path": video_path,

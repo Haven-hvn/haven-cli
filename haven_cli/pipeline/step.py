@@ -158,13 +158,10 @@ class PipelineStep(ABC):
                     
                     # Emit complete event.
                     #
-                    # ``video_id`` is REQUIRED by ``_on_stage_complete``
-                    # in the TUI's StateManager (haven_tui/core/state_manager.py
-                    # ~line 1169) — omitting it makes per-stage ✅ ticks never
-                    # appear on the event path; the TUI only catches up on
-                    # the next ~2s poll.  We also forward ``stage`` (alias of
-                    # ``step_name``) because the handler keys on ``stage`` to
-                    # decide which status field to flip.
+                    # ``video_id`` is REQUIRED by event consumers (see
+                    # tests/pipeline/test_event_payload_contract.py).  We also
+                    # forward ``stage`` (alias of ``step_name``) for consumers
+                    # that key on it.
                     await self._emit_event(EventType.STEP_COMPLETE, context, {
                         "video_id": context.video_id,
                         "step_name": self.name,
@@ -222,9 +219,7 @@ class PipelineStep(ABC):
         await self.on_error(context, result.error)
         
         # Emit failed event.  ``video_id`` and ``stage`` are REQUIRED by
-        # the TUI's ``_on_step_failed`` → ``_on_pipeline_failed`` chain
-        # (haven_tui/core/state_manager.py).  Without them the failure
-        # status never reflects in the TUI until the next ~2s poll.
+        # event consumers (see tests/pipeline/test_event_payload_contract.py).
         await self._emit_event(EventType.STEP_FAILED, context, {
             "video_id": context.video_id,
             "step_name": self.name,
@@ -340,8 +335,7 @@ class PipelineStep(ABC):
         # Call on_skip hook
         await self.on_skip(context, reason)
         
-        # Emit skip event.  ``video_id`` is REQUIRED by
-        # ``StateManager._on_step_skipped`` (haven_tui/core/state_manager.py).
+        # Emit skip event.  ``video_id`` is REQUIRED by event consumers.
         await self._emit_event(EventType.STEP_SKIPPED, context, {
             "video_id": context.video_id,
             "step_name": self.name,

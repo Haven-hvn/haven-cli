@@ -1,5 +1,5 @@
 #!/bin/bash
-# Quick install script for Haven TUI
+# Quick install script for Haven CLI
 # Usage: curl -fsSL https://raw.githubusercontent.com/haven/haven-cli/main/install.sh | bash
 
 set -e
@@ -13,7 +13,6 @@ NC='\033[0m' # No Color
 
 # Configuration
 PACKAGE_NAME="haven-cli"
-TUI_ENTRY_POINT="haven-tui"
 
 # Helper functions
 print_info() {
@@ -136,10 +135,10 @@ install_package() {
     # Check if installing from local source or PyPI
     if [ -f "pyproject.toml" ] && grep -q "haven-cli" pyproject.toml 2>/dev/null; then
         print_info "Installing from local source..."
-        $PIP_CMD install -e ".[tui]" --ignore-installed typing_extensions --break-system-packages
+        $PIP_CMD install -e . --ignore-installed typing_extensions --break-system-packages
     else
         print_info "Installing from PyPI..."
-        $PIP_CMD install "$PACKAGE_NAME[tui]" --ignore-installed typing_extensions --break-system-packages
+        $PIP_CMD install "$PACKAGE_NAME" --ignore-installed typing_extensions --break-system-packages
     fi
     
     if [ $? -eq 0 ]; then
@@ -160,14 +159,6 @@ check_installation() {
         print_warning "Haven CLI command not found in PATH"
         print_info "You may need to add Python's user bin directory to your PATH"
     fi
-    
-    if command -v $TUI_ENTRY_POINT &> /dev/null; then
-        TUI_VERSION=$($TUI_ENTRY_POINT --version 2>/dev/null || echo "unknown")
-        print_success "Haven TUI is available: $TUI_VERSION"
-    else
-        print_warning "Haven TUI command not found in PATH"
-        print_info "You may need to add Python's user bin directory to your PATH"
-    fi
 }
 
 print_usage() {
@@ -180,7 +171,6 @@ print_usage() {
     echo "  haven config init        # Initialize configuration"
     echo "  haven upload <file>      # Upload a video file"
     echo "  haven run                # Start the daemon"
-    echo "  $TUI_ENTRY_POINT         # Launch the TUI"
     echo ""
     echo "Documentation:"
     echo "  https://github.com/haven/haven-cli#readme"

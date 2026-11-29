@@ -138,10 +138,9 @@ class PipelineManager:
         try:
             # Emit pipeline started event.
             #
-            # ``video_id`` is REQUIRED by ``StateManager._on_pipeline_started``
-            # (haven_tui/core/state_manager.py); without it the handler bails
-            # silently and the TUI only catches up on the next ~2s polling
-            # tick.  ``context.video_id`` may legitimately be ``None`` on the
+            # ``video_id`` is REQUIRED by event consumers (see
+            # tests/pipeline/test_event_payload_contract.py).
+            # ``context.video_id`` may legitimately be ``None`` on the
             # very first run (before ingest assigns one), so we forward it
             # as-is — downstream handlers tolerate ``None`` by no-op'ing.
             await self._emit_event(EventType.PIPELINE_STARTED, context, {
@@ -168,10 +167,8 @@ class PipelineManager:
                 started_at=started_at,
             )
             
-            # Emit completion event.  ``video_id`` is REQUIRED by both
-            # ``_on_pipeline_complete`` and ``_on_pipeline_failed`` in the
-            # TUI's StateManager; omitting it makes the final ✅/❌ tick
-            # never appear over the event path (only via the 2s poll).
+            # Emit completion event.  ``video_id`` is REQUIRED by event
+            # consumers (see tests/pipeline/test_event_payload_contract.py).
             if pipeline_result.success:
                 await self._emit_event(EventType.PIPELINE_COMPLETE, context, {
                     "video_id": context.video_id,

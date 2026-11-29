@@ -667,7 +667,7 @@ class YouTubePlugin(ArchiverPlugin):
         """
         import yt_dlp
         from datetime import datetime, timezone
-        from haven_tui.data.download_tracker import DownloadProgress, DownloadStatus
+        from haven_cli.services.download_tracker import DownloadProgress, DownloadStatus
         
         video_id = source.source_id
         output_path: Optional[str] = None
@@ -930,7 +930,7 @@ class YouTubePlugin(ArchiverPlugin):
         """
         if self._progress_tracker is not None:
             try:
-                from haven_tui.data.download_tracker import DownloadProgress, DownloadStatus
+                from haven_cli.services.download_tracker import DownloadProgress, DownloadStatus
                 from datetime import datetime, timezone
                 
                 progress = DownloadProgress(
