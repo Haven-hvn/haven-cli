@@ -89,8 +89,39 @@ class TestUploadStepConfig:
         )
         
         config = step._get_filecoin_config(context)
-        
+
         assert config["wait_for_deal"] is True
+
+    def test_get_filecoin_config_synapse_from_nested_pipeline(self):
+        """Daemon passes HavenConfig.__dict__: synapse_* is nested."""
+        from types import SimpleNamespace
+
+        pipeline = SimpleNamespace(
+            synapse_copies=15,
+            synapse_min_copies=5,
+            synapse_provider_ids=[],
+            synapse_exclude_provider_ids=[7],
+        )
+        step = UploadStep(config={"pipeline": pipeline, "data_dir": "/tmp/x"})
+        context = PipelineContext(source_path=Path("/tmp/test.mp4"), options={})
+
+        config = step._get_filecoin_config(context)
+
+        assert config["synapse_copies"] == 15
+        assert config["synapse_min_copies"] == 5
+        assert config["synapse_provider_ids"] == []
+        assert config["synapse_exclude_provider_ids"] == [7]
+
+    def test_get_filecoin_config_flat_synapse_wins_over_nested(self):
+        from types import SimpleNamespace
+
+        pipeline = SimpleNamespace(synapse_copies=15, synapse_min_copies=5)
+        step = UploadStep(config={"pipeline": pipeline, "synapse_copies": 3})
+        context = PipelineContext(source_path=Path("/tmp/test.mp4"), options={})
+
+        config = step._get_filecoin_config(context)
+
+        assert config["synapse_copies"] == 3
 
 
 class TestUploadStepJSBridge:

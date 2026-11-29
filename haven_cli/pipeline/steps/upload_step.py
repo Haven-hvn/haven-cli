@@ -802,17 +802,30 @@ class UploadStep(ConditionalStep):
             except Exception as exc:  # never block the upload on grouping
                 logger.warning("Dataset-per-epoch selection failed (%s); using default reuse", exc)
 
+        # The daemon passes HavenConfig.__dict__, where synapse_* lives
+        # on the nested ``pipeline`` object, not at top level. Fall back
+        # to it so the configured replication target is not silently 1.
+        def synapse_value(name: str, default: Any) -> Any:
+            value = self._config.get(name)
+            if value is not None:
+                return value
+            if pipeline_cfg is not None:
+                if isinstance(pipeline_cfg, dict):
+                    return pipeline_cfg.get(name, default)
+                return getattr(pipeline_cfg, name, default)
+            return default
+
         return {
             "data_set_id": context.options.get("dataset_id") or epoch_dataset_id or self._config.get("data_set_id", 1),
             "epoch_dataset_id": epoch_dataset_id,
             "epoch_fresh_dataset": epoch_fresh_dataset,
             "epoch_dataset_epoch": epoch_dataset_epoch,
             "wait_for_deal": self._config.get("wait_for_deal", False),
-            "synapse_copies": int(self._config.get("synapse_copies", 1) or 1),
-            "synapse_min_copies": int(self._config.get("synapse_min_copies", 1) or 1),
-            "synapse_provider_ids": list(self._config.get("synapse_provider_ids") or []),
+            "synapse_copies": int(synapse_value("synapse_copies", 1) or 1),
+            "synapse_min_copies": int(synapse_value("synapse_min_copies", 1) or 1),
+            "synapse_provider_ids": list(synapse_value("synapse_provider_ids", []) or []),
             "synapse_exclude_provider_ids": list(
-                self._config.get("synapse_exclude_provider_ids") or []),
+                synapse_value("synapse_exclude_provider_ids", []) or []),
             "data_dir": self._config.get("data_dir"),
             "reputation_db_path": self._config.get("reputation_db_path"),
             "rpc_url": rpc_url,
