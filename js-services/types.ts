@@ -95,6 +95,8 @@ export interface SynapseUploadResult {
   targetCopies?: number;
   committedCopies?: number;
   failedProviders?: string[];
+  /** Providers classified non-public (auth-gated) during this upload. */
+  nonPublicProviders?: string[];
   dataSetId?: string;
   serviceProvider?: string;
   catalogOwner?: string;

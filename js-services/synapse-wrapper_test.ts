@@ -14,11 +14,33 @@ import {
   resolveReuseDataSetId,
   resolveReuseDataSetIds,
   parseProviderIds,
+  partitionProviders,
+  mergeUploadResults,
   synapseCopies,
   synapseExcludeProviderIds,
   synapseMinCopies,
   synapseProviderIds,
 } from './synapse-wrapper.ts';
+
+Deno.test('partitionProviders splits disjoint and complete', () => {
+  const groups = partitionProviders([1n, 2n, 3n, 4n, 5n, 6n, 7n], 3);
+  assertEquals(groups.length, 3);
+  const flat = groups.flat();
+  assertEquals(flat.length, 7);
+  assertEquals(new Set(flat.map(String)).size, 7); // disjoint, complete
+  assertEquals(partitionProviders([1n], 3), [[1n]]);
+  assertEquals(partitionProviders([], 3), []);
+});
+
+Deno.test('mergeUploadResults merges copies over one shared CAR', () => {
+  const merged = mergeUploadResults([
+    { copies: [{ providerId: 1n }], failedAttempts: [{}], complete: false },
+    { copies: [{ providerId: 2n }], failedAttempts: [], complete: false },
+  ] as never, 2);
+  assertEquals((merged.copies ?? []).length, 2);
+  assertEquals((merged.failedAttempts ?? []).length, 1);
+  assertEquals(merged.complete, true);
+});
 
 Deno.test('filecoinWithCdnEnabled defaults true unless env disables', () => {
   const prev = Deno.env.get('HAVEN_FILECOIN_WITH_CDN');

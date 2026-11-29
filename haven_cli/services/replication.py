@@ -43,6 +43,7 @@ class ReplicationResult:
     target_copies: int
     copies: list[dict[str, Any]] = field(default_factory=list)
     failed_providers: list[int] = field(default_factory=list)
+    non_public_providers: list[int] = field(default_factory=list)
 
     @property
     def committed_copies(self) -> int:
@@ -66,6 +67,7 @@ class ReplicationResult:
             "committedCopies": self.committed_copies,
             "rangeCapableCopyCount": self.range_capable_copy_count,
             "failedProviders": list(self.failed_providers),
+            "nonPublicProviders": list(self.non_public_providers),
             "degraded": self.degraded,
         }
 
@@ -87,6 +89,7 @@ async def top_up_replication(
     rng: random.Random | None = None,
     exclude: set[int] | frozenset[int] = frozenset(),
     probe_copy: Callable[[int], Awaitable[bool | None]] | None = None,
+    non_public_providers: set[int] | frozenset[int] = frozenset(),
 ) -> ReplicationResult:
     """Top up ``initial_copies`` to ``target`` range-capable copies.
 
@@ -98,21 +101,25 @@ async def top_up_replication(
     never deferred to CID persistence or the Arkiv sync.
     """
     result = ReplicationResult(target_copies=target, copies=list(initial_copies))
+    result.non_public_providers = sorted(set(non_public_providers))
     for copy in result.copies:
         _record_copy(store, piece_cid, copy)
 
-    tried: set[int] = set(result.failed_providers) | set(exclude)
     committed_ids = {int(c["providerId"]) for c in result.copies
                      if c.get("providerId") not in (None, "")}
-    tried |= committed_ids
+    # A provider gets at most 2 consecutive attempts in-run: the first
+    # miss may be timing (secondaries still pulling), the second strike
+    # quarantines it in the store and it leaves the pool. Non-public
+    # providers (auth-gated staging boxes) are never attempted at all.
+    attempts: dict[int, int] = {}
+    blocked: set[int] = set(exclude) | set(non_public_providers) | committed_ids
 
     while result.range_capable_copy_count < target:
         remaining = target - result.range_capable_copy_count
         picks = store.pick_providers(
-            candidates, remaining, exclude=tried, rng=rng)
+            candidates, remaining, exclude=blocked, rng=rng)
         if not picks:
             break
-        tried.update(picks)
         # Single batched upload for the whole round: the SDK streams to
         # one primary and secondaries pull SP-to-SP, so this is O(1)
         # client uploads/CAR builds regardless of len(picks).
@@ -132,6 +139,7 @@ async def top_up_replication(
                 continue
             committed.add(pid)
             committed_ids.add(pid)
+            blocked.add(pid)
             result.copies.append(copy)
             _record_copy(store, piece_cid, copy)
         for pid in picks:
@@ -150,10 +158,16 @@ async def top_up_replication(
                     copy = {"providerId": pid, "rangeCapable": True}
                     result.copies.append(copy)
                     committed_ids.add(pid)
+                    blocked.add(pid)
                     _record_copy(store, piece_cid, copy)
                 else:
-                    result.failed_providers.append(pid)
+                    attempts[pid] = attempts.get(pid, 0) + 1
                     store.record_outcome(pid, success=False, verified=False)
+                    if attempts[pid] >= 2:
+                        # Second consecutive strike: quarantined by the
+                        # store; out of the pool for the rest of the run.
+                        blocked.add(pid)
+                        result.failed_providers.append(pid)
 
     if result.committed_copies == 0:
         raise MinCopiesNotMet(

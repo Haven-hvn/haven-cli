@@ -95,7 +95,8 @@ async def test_below_min_copies_with_a_commit_returns_degraded(store):
     assert result.committed_copies == 1
     assert result.degraded is True
     assert store.live_range_capable_count("bafkzcibx") == 1
-    assert not store.is_quarantined(2)  # first unverified miss: no quarantine
+    # Retried once in-run; the second consecutive miss quarantines.
+    assert store.is_quarantined(2)
 
 
 @pytest.mark.asyncio
@@ -129,4 +130,36 @@ async def test_exhausted_retries_report_degraded_and_failed(store):
     assert result.degraded is True
     assert result.failed_providers == [2]
     assert result.as_dict()["targetCopies"] == 3
-    assert not store.is_quarantined(2)  # first unverified miss: no quarantine
+    # Two consecutive unverified misses quarantine (2 strikes is enough).
+    assert store.is_quarantined(2)
+
+
+@pytest.mark.asyncio
+async def test_failed_provider_retried_once_then_succeeds(store):
+    """A first miss is timing: the provider gets one retry in-run."""
+    calls = []
+
+    async def upload_batch(pids):
+        calls.append(list(pids))
+        if len(calls) == 1:
+            return []
+        return [_copy(pid) for pid in pids]
+
+    result = await top_up_replication(
+        initial_copies=[_copy(1)], target=2, min_copies=1,
+        candidates=[1, 2], store=store, upload_batch=upload_batch,
+        rng=random.Random(0))
+    assert result.range_capable_copy_count == 2
+    assert result.failed_providers == []
+    assert not store.is_quarantined(2)
+
+
+@pytest.mark.asyncio
+async def test_non_public_providers_never_picked(store):
+    calls = []
+    result = await top_up_replication(
+        initial_copies=[_copy(1)], target=3, min_copies=1,
+        candidates=[1, 2, 3], store=store, upload_batch=_batch(calls),
+        rng=random.Random(0), non_public_providers={2})
+    assert all(2 not in call for call in calls)
+    assert result.committed_copies == 2  # 1 + provider 3 only

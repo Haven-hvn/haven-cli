@@ -50,6 +50,13 @@ from haven_cli.services.foc_upload import FocUploadError, verify_foc_upload_js_r
 logger = logging.getLogger(__name__)
 
 
+def _is_non_public_url(url: str) -> bool:
+    """Staging/test service URLs are registered but not public SPs."""
+    host = url.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0].lower()
+    return host.startswith("staging.") or ".staging." in host
+
+
+
 # ============================================================================
 # Progress Stage Constants
 # ============================================================================
@@ -841,6 +848,8 @@ class UploadStep(ConditionalStep):
             "synapse_provider_ids": list(synapse_value("synapse_provider_ids", []) or []),
             "synapse_exclude_provider_ids": list(
                 synapse_value("synapse_exclude_provider_ids", []) or []),
+            "synapse_upload_batches": int(
+                synapse_value("synapse_upload_batches", 3) or 3),
             "data_dir": self._config.get("data_dir"),
             "reputation_db_path": self._config.get("reputation_db_path"),
             "rpc_url": rpc_url,
@@ -912,13 +921,21 @@ class UploadStep(ConditionalStep):
             logger.warning("Provider registry lookup failed (%s); top-up degraded", exc)
             return []
         ids: List[int] = []
+        non_public: set[int] = set()
         for row in (payload or {}).get("providers") or []:
             if row.get("reachable") is False:
                 continue
             try:
-                ids.append(int(row.get("providerId")))
+                pid = int(row.get("providerId"))
             except (TypeError, ValueError):
                 continue
+            if _is_non_public_url(str(row.get("serviceUrl") or "")):
+                # Auth-gated staging boxes are registered on-chain but
+                # not public SPs; never attempt them.
+                non_public.add(pid)
+                continue
+            ids.append(pid)
+        self._non_public_provider_ids = non_public
         return ids
 
     async def _probe_piece_providers(self, piece_cid, network_mode="testnet"):
@@ -982,9 +999,26 @@ class UploadStep(ConditionalStep):
                     "Could not record outcome for provider %s: %s", pid, exc
                 )
 
+    async def _initial_upload(self, upload_params, initial_provider_ids,
+                              batch_count):
+        """Initial upload, batched concurrently inside the wrapper.
+
+        One ``synapse.upload`` RPC: the wrapper splits ``providerIds``
+        into ``parallelBatches`` disjoint groups, each with its own SDK
+        primary, all streaming from the single CAR built for this call
+        (fresh stream per batch, one dispose). One flaky or non-public
+        primary fails only its batch; the wrapper merges the rest and
+        reports auth-gated primaries as ``nonPublicProviders``.
+        """
+        params = dict(upload_params)
+        if initial_provider_ids and batch_count > 1:
+            params["parallelBatches"] = batch_count
+        return await self._js_call_with_retry(
+            "synapse.upload", params, timeout=6000.0, max_retries=1)
+
     async def _top_up_to_target(self, *, result, file_to_upload, upload_metadata,
                                 target_copies, min_copies, candidates,
-                                exclude_ids, store):
+                                exclude_ids, store, non_public_ids=frozenset()):
         """Run the top-up loop and merge its copies into ``result``."""
         from haven_cli.services.replication import MinCopiesNotMet, top_up_replication
 
@@ -996,8 +1030,11 @@ class UploadStep(ConditionalStep):
         # _record_failed_providers), so a provider still pulling is
         # credited, not quarantined and dropped from the pool.
         network_mode = self._config.get("network_mode", "testnet")
+        initial_failed = [p for p in (result.get("failedProviders") or [])
+                          if p not in non_public_ids
+                          and str(p) not in {str(x) for x in non_public_ids}]
         await self._record_failed_providers(
-            store, result.get("failedProviders"),
+            store, initial_failed,
             piece_cid=piece_cid, network_mode=network_mode)
         probe_cache: dict = {}
 
@@ -1025,7 +1062,7 @@ class UploadStep(ConditionalStep):
                 initial_copies=initial, target=target_copies,
                 min_copies=min_copies, candidates=candidates, store=store,
                 upload_batch=upload_batch, piece_cid=piece_cid, exclude=exclude_ids,
-                probe_copy=probe_copy)
+                probe_copy=probe_copy, non_public_providers=set(non_public_ids))
         except MinCopiesNotMet as exc:
             raise RuntimeError(str(exc)) from exc
         merged = dict(result)
@@ -1154,13 +1191,10 @@ class UploadStep(ConditionalStep):
             if exclude_ids:
                 upload_params["excludeProviderIds"] = sorted(exclude_ids)
 
+        batch_count = max(1, int(config.get("synapse_upload_batches", 3) or 3))
         try:
-            result = await self._js_call_with_retry(
-                "synapse.upload",
-                upload_params,
-                timeout=6000.0,  # 100 minutes timeout for upload
-                max_retries=1,  # Only 1 retry for long uploads
-            )
+            result = await self._initial_upload(
+                upload_params, initial_provider_ids, batch_count)
         except Exception as e:
             logger.error(f"Filecoin upload failed: {e}")
             # The initial batch produced no committed copy. Record the
@@ -1172,6 +1206,12 @@ class UploadStep(ConditionalStep):
             raise RuntimeError(f"Upload to Filecoin failed: {e}") from e
 
         if target_copies > 1 and store is not None:
+            non_public_ids = set(getattr(self, "_non_public_provider_ids", set()))
+            for raw in result.get("nonPublicProviders") or []:
+                try:
+                    non_public_ids.add(int(raw))
+                except (TypeError, ValueError):
+                    continue
             result = await self._top_up_to_target(
                 result=result,
                 file_to_upload=file_to_upload,
@@ -1181,6 +1221,7 @@ class UploadStep(ConditionalStep):
                 candidates=candidates,
                 exclude_ids=exclude_ids,
                 store=store,
+                non_public_ids=non_public_ids,
             )
 
         await on_progress(STAGE_CONFIRMING, CONFIRMATION_PERCENT, 0, 0)

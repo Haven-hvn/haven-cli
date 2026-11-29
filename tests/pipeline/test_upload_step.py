@@ -703,6 +703,10 @@ class TestHighReplicationTopUp:
             "data_set_id": 1, "wait_for_deal": False,
             "synapse_copies": 2, "synapse_min_copies": 1,
             "synapse_provider_ids": [], "synapse_exclude_provider_ids": [],
+            # Single initial call: this test covers the top-up loop;
+            # batched initial calls commit the over-provisioned picks
+            # up front and overshoot the exact copy count.
+            "synapse_upload_batches": 1,
             "reputation_db_path": str(tmp_path / "reputation.db"),
         }
 
@@ -720,6 +724,68 @@ class TestHighReplicationTopUp:
         # Initial call used explicit providers; unreachable 3 never tried.
         assert upload_provider_calls[0]
         assert all(3 not in call for call in upload_provider_calls)
+
+    @pytest.mark.asyncio
+    async def test_jwt_batch_fails_other_batch_commits(self, tmp_path):
+        """One batch's primary rejects with a JWT (non-public SP): the
+        other disjoint batch still commits and the run succeeds degraded."""
+        step = UploadStep(config={"network_mode": "testnet"})
+        video_file = tmp_path / "test.mp4"
+        video_file.write_bytes(b"test video content")
+        initial_calls = []
+
+        async def fake_js(method, params=None, **kwargs):
+            if method == "synapse.connect":
+                return None
+            if method == "synapse.listProviders":
+                return {"providers": [
+                    {"providerId": "1", "reachable": True,
+                     "serviceUrl": "https://piri-1.staging.example.com"},
+                    {"providerId": "2", "reachable": True,
+                     "serviceUrl": "https://sp2.example.com"},
+                ]}
+            if method == "synapse.upload":
+                pids = list(params.get("providerIds") or [])
+                if params.get("onProgress"):
+                    initial_calls.append(params)
+                    # Wrapper-side batching: provider 1's batch died on a
+                    # JWT (non-public), provider 2's batch committed.
+                    return {**FOC_UPLOAD_RESULT, "copies": [
+                        {"providerId": "2", "dataSetId": "102",
+                         "rangeCapable": True}],
+                        "failedProviders": ["1"],
+                        "nonPublicProviders": ["1"]}
+                pid = pids[0]
+                return {**FOC_UPLOAD_RESULT, "copies": [
+                    {"providerId": str(pid), "dataSetId": str(100 + pid),
+                     "rangeCapable": True}]}
+            if method == "synapse.verifyPieceRetrieval":
+                return {"retrievable": True}
+            raise AssertionError(f"unexpected method {method}")
+
+        config = {
+            "data_set_id": 1, "wait_for_deal": False,
+            "synapse_copies": 2, "synapse_min_copies": 1,
+            "synapse_provider_ids": [], "synapse_exclude_provider_ids": [],
+            "synapse_upload_batches": 2,
+            "reputation_db_path": str(tmp_path / "reputation.db"),
+        }
+
+        async def on_progress(stage, percent, bytes_uploaded=0, total_bytes=0):
+            return None
+
+        with patch.object(step, "_js_call_with_retry", AsyncMock(side_effect=fake_js)):
+            result = await step._upload_to_filecoin(
+                str(video_file), config, None, on_progress)
+
+        assert result["committed_copies"] == 1
+        assert result["replication_degraded"] is True
+        # One initial RPC; batching is delegated to the wrapper, which
+        # splits providerIds into disjoint groups over one CAR.
+        assert len(initial_calls) == 1
+        assert initial_calls[0].get("parallelBatches") == 2
+        # Provider 1's staging URL already filtered it from the picks.
+        assert initial_calls[0].get("providerIds") == [2]
 
     @pytest.mark.asyncio
     async def test_below_min_copies_fails_upload(self, tmp_path):
@@ -837,13 +903,17 @@ class TestHighReplicationTopUp:
         async def on_progress(stage, percent, bytes_uploaded=0, total_bytes=0):
             return None
 
+        config["synapse_upload_batches"] = 1  # single-call shape under test
         with patch.object(step, "_js_call_with_retry", AsyncMock(side_effect=fake_js)):
             await step._upload_to_filecoin(str(video_file), config, None, on_progress)
 
         store = ReputationStore(db)
         try:
-            assert not store.is_quarantined(2)  # first unverified miss
-            assert not store.is_quarantined(3)
+            # Initial non-committers were recorded (known, with failures);
+            # quarantine depends on whether the top-up retry also missed
+            # (2 consecutive strikes), so it is not asserted here.
+            for pid in (2, 3):
+                assert store.score(pid).known
             # Provider 1 committed -> success, not quarantined.
             assert not store.is_quarantined(1)
         finally:

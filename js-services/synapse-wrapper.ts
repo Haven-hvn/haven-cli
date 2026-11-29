@@ -588,6 +588,31 @@ function isPieceCid(cid: string): boolean {
   return cid.startsWith(PIECE_CID_PREFIX);
 }
 
+/** Split provider ids into disjoint contiguous groups for parallel batches. */
+export function partitionProviders<T>(ids: T[], batchCount: number): T[][] {
+  if (batchCount <= 1 || ids.length <= 1) return ids.length ? [ [...ids] ] : [];
+  const size = Math.ceil(ids.length / batchCount);
+  const groups: T[][] = [];
+  for (let i = 0; i < ids.length; i += size) groups.push(ids.slice(i, i + size));
+  return groups;
+}
+
+/** Merge per-batch upload results over one shared CAR into one result. */
+export function mergeUploadResults(
+  results: UploadExecutionResult[],
+  copyTarget: number,
+): UploadExecutionResult {
+  const copies = results.flatMap((r) => r.copies ?? []);
+  const failedAttempts = results.flatMap((r) => r.failedAttempts ?? []);
+  const first = results[0];
+  return {
+    ...first,
+    copies,
+    failedAttempts,
+    complete: copies.length >= copyTarget,
+  } as UploadExecutionResult;
+}
+
 function assertFocUploadCommitted(uploadResult: UploadExecutionResult): void {
   // `complete` is SDK arithmetic (copies == requested target), not a
   // verdict on the copies that did commit. A partial round still yields
@@ -1164,21 +1189,67 @@ class SynapseWrapperImpl implements SynapseWrapper {
       const rootCid = CID.parse(rootCidString);
 
       let uploadResult: UploadExecutionResult;
+      const nonPublicFromBatches: string[] = [];
       try {
-        uploadResult = await this._executeUploadWithTimeout(
-          synapse,
-          carBuild.openStream,
-          carFileSize,
-          rootCid,
-          filePath,
-          onProgress,
-          3,
-          18000000,
-          reuseDataSetIds,
-          copyTarget,
-          pinnedProviders,
-          excludeProviders
-        );
+        const parallelBatches = typeof uploadArgs.parallelBatches === 'number'
+          ? Math.floor(uploadArgs.parallelBatches)
+          : 1;
+        const groups = parallelBatches > 1 && copyTarget > 1
+          ? partitionProviders(pinnedProviders, parallelBatches)
+          : [];
+        if (groups.length > 1) {
+          // Concurrent disjoint batches over ONE in-run CAR: each batch
+          // gets a fresh stream from carBuild.openStream, the temp CAR
+          // is disposed exactly once below, and one batch's primary
+          // failing rejects only that batch.
+          const settled = await Promise.allSettled(groups.map((group) =>
+            this._executeUploadWithTimeout(
+              synapse as never,
+              carBuild.openStream,
+              carFileSize,
+              rootCid,
+              filePath,
+              onProgress,
+              3,
+              18000000,
+              undefined,
+              group.length,
+              group,
+              excludeProviders
+            )
+          ));
+          const fulfilled = settled
+            .filter((s): s is PromiseFulfilledResult<UploadExecutionResult> =>
+              s.status === 'fulfilled')
+            .map((s) => s.value);
+          for (const s of settled) {
+            if (s.status !== 'rejected') continue;
+            const m = /\[non-public provider (\d+)\]/.exec(
+              s.reason instanceof Error ? s.reason.message : String(s.reason));
+            if (m) nonPublicFromBatches.push(m[1]);
+          }
+          if (fulfilled.length === 0) {
+            const first = settled.find((s) => s.status === 'rejected') as
+              PromiseRejectedResult | undefined;
+            throw first?.reason ?? new Error('All upload batches failed');
+          }
+          uploadResult = mergeUploadResults(fulfilled, copyTarget);
+        } else {
+          uploadResult = await this._executeUploadWithTimeout(
+            synapse,
+            carBuild.openStream,
+            carFileSize,
+            rootCid,
+            filePath,
+            onProgress,
+            3,
+            18000000,
+            reuseDataSetIds,
+            copyTarget,
+            pinnedProviders,
+            excludeProviders
+          );
+        }
       } finally {
         // Clean up temp CAR file if one was created (no-op for streaming single-block)
         await carBuild.dispose();
@@ -1257,6 +1328,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
           .map(String)
           .filter((id) => !copies.some((c) =>
             String((c as unknown as Record<string, unknown>).providerId ?? '') === id)),
+        nonPublicProviders: nonPublicFromBatches,
         distinctProviderCount,
         rangeCapableCopyCount,
         copies: copies.map((copy, index) => {
@@ -1493,8 +1565,17 @@ class SynapseWrapperImpl implements SynapseWrapper {
             continue;
           }
         } else {
-          // Non-timeout error, don't retry
+          // Non-timeout error, don't retry. An auth rejection from the
+          // batch primary means that SP is not public (e.g. an auth-
+          // gated staging box): tag it so Python classifies it as
+          // non-public instead of an ordinary provider failure.
           this._logger.error(`Upload failed with non-retryable error: ${errorMessage}`);
+          if (/jwt/i.test(errorMessage)) {
+            const primary = (providerIdsOverride ?? [])[0];
+            if (primary != null) {
+              throw new Error(`${errorMessage} [non-public provider ${primary}]`);
+            }
+          }
           throw error;
         }
       } finally {
