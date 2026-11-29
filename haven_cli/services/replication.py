@@ -86,6 +86,7 @@ async def top_up_replication(
     piece_cid: str = "",
     rng: random.Random | None = None,
     exclude: set[int] | frozenset[int] = frozenset(),
+    probe_copy: Callable[[int], Awaitable[bool | None]] | None = None,
 ) -> ReplicationResult:
     """Top up ``initial_copies`` to ``target`` range-capable copies.
 
@@ -135,8 +136,24 @@ async def top_up_replication(
             _record_copy(store, piece_cid, copy)
         for pid in picks:
             if pid not in committed:
-                result.failed_providers.append(pid)
-                store.record_outcome(pid, success=False)
+                # A non-commit inside one round is timing, not proof of
+                # absence: secondaries may still be pulling. Re-probe by
+                # PieceCID before blaming; a serving provider becomes a
+                # recorded copy instead of a failure.
+                serving = None
+                if probe_copy is not None and piece_cid:
+                    try:
+                        serving = await probe_copy(pid)
+                    except Exception:
+                        serving = None
+                if serving:
+                    copy = {"providerId": pid, "rangeCapable": True}
+                    result.copies.append(copy)
+                    committed_ids.add(pid)
+                    _record_copy(store, piece_cid, copy)
+                else:
+                    result.failed_providers.append(pid)
+                    store.record_outcome(pid, success=False, verified=False)
 
     if result.committed_copies == 0:
         raise MinCopiesNotMet(

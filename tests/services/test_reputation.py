@@ -32,6 +32,15 @@ def test_failure_quarantines_with_escalating_backoff(store):
     assert store.is_quarantined(7, now=5000.0 + QUARANTINE_BACKOFF_SECONDS[1] - 1)
 
 
+def test_unverified_failure_does_not_quarantine_on_first_miss(store):
+    store.record_outcome(7, success=False, now=1000.0, verified=False)
+    assert not store.is_quarantined(7, now=1000.0)
+    assert store.score(7, now=1000.0).score < 0.5
+    # A repeated unverified miss does quarantine.
+    store.record_outcome(7, success=False, now=2000.0, verified=False)
+    assert store.is_quarantined(7, now=2000.0)
+
+
 def test_success_clears_quarantine_and_raises_score(store):
     store.record_outcome(7, success=False, now=1000.0)
     store.record_outcome(7, success=True, now=2000.0)

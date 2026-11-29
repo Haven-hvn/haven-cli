@@ -93,8 +93,17 @@ class ReputationStore:
         success: bool,
         throughput: float | None = None,
         now: float | None = None,
+        verified: bool = True,
     ) -> None:
-        """Record one outcome; a failure quarantines with backoff."""
+        """Record one outcome; a failure quarantines with backoff.
+
+        An unverified failure (a provider merely did not commit inside
+        one upload round, where secondaries may still be pulling) does
+        not quarantine on the first miss: it counts toward the score
+        and only quarantines once it repeats consecutively. Verified
+        failures (e.g. a PieceCID probe showing the provider does not
+        serve a piece it should) quarantine immediately, as before.
+        """
         now = time.time() if now is None else now
         row = self._row(provider_id)
         successes, failures = (row[0], row[1]) if row else (0.0, 0.0)
@@ -107,8 +116,11 @@ class ReputationStore:
         else:
             failures += 1.0
             consecutive = (row[4] if row else 0) + 1
-            level = min((row[5] if row else 0) + 1, len(QUARANTINE_BACKOFF_SECONDS))
-            until = now + QUARANTINE_BACKOFF_SECONDS[level - 1]
+            if not verified and consecutive < 2:
+                level, until = 0, 0.0
+            else:
+                level = min((row[5] if row else 0) + 1, len(QUARANTINE_BACKOFF_SECONDS))
+                until = now + QUARANTINE_BACKOFF_SECONDS[level - 1]
         t_sum = (row[2] if row else 0.0) + (throughput or 0.0)
         t_cnt = (row[3] if row else 0) + (1 if throughput is not None else 0)
         self._conn.execute(

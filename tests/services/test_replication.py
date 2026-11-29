@@ -95,7 +95,26 @@ async def test_below_min_copies_with_a_commit_returns_degraded(store):
     assert result.committed_copies == 1
     assert result.degraded is True
     assert store.live_range_capable_count("bafkzcibx") == 1
-    assert store.is_quarantined(2)
+    assert not store.is_quarantined(2)  # first unverified miss: no quarantine
+
+
+@pytest.mark.asyncio
+async def test_probe_converts_noncommit_to_recorded_copy(store):
+    """A pick that missed the round but serves the piece by CID is a copy."""
+    calls = []
+
+    async def probe_copy(pid):
+        return pid == 2
+
+    result = await top_up_replication(
+        initial_copies=[_copy(1)], target=2, min_copies=1,
+        candidates=[1, 2], store=store,
+        upload_batch=_batch(calls, lambda pid: None),
+        piece_cid="bafkzcibx", rng=random.Random(0), probe_copy=probe_copy)
+    assert result.committed_copies == 2
+    assert result.failed_providers == []
+    assert store.live_range_capable_count("bafkzcibx") == 2
+    assert not store.is_quarantined(2)
 
 
 @pytest.mark.asyncio
@@ -110,4 +129,4 @@ async def test_exhausted_retries_report_degraded_and_failed(store):
     assert result.degraded is True
     assert result.failed_providers == [2]
     assert result.as_dict()["targetCopies"] == 3
-    assert store.is_quarantined(2)
+    assert not store.is_quarantined(2)  # first unverified miss: no quarantine

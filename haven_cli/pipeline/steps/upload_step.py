@@ -923,30 +923,65 @@ class UploadStep(ConditionalStep):
                 continue
         return ids
 
-    @staticmethod
-    def _record_failed_providers(store, provider_ids) -> None:
-        """Record providers that were tried but did not commit as failures.
+    async def _probe_piece_providers(self, piece_cid, network_mode="testnet"):
+        """Map providerId -> rangeCapable for a piece, via the JS registry probe.
 
-        ``synapse.upload`` reports, in ``failedProviders``, the providers it
-        attempted that did not produce a committed copy (typically the ones
-        answering 401/404 during IPNI indexing confirmation). Recording each
-        as ``success=False`` bumps its failure count and quarantines repeat
-        offenders (7d -> 30d -> 90d), so the reputation-weighted picker stops
-        re-picking dead SPs. Without this the initial round's failures are
-        dropped and every run re-rolls the same dead providers forever.
+        ``synapse.listProviders`` with a pieceCid range-probes every
+        registered provider's ``/piece/{cid}`` endpoint, independent of
+        what any single upload round reported. Returns {} on any bridge
+        failure (probe inconclusive for every provider).
+        """
+        if not piece_cid:
+            return {}
+        try:
+            payload = await self._js_call_with_retry(
+                "synapse.listProviders",
+                {"pieceCid": piece_cid, "networkMode": network_mode},
+                timeout=300.0, max_retries=1)
+        except Exception as exc:
+            logger.warning("PieceCID provider probe failed (%s)", exc)
+            return {}
+        out = {}
+        for row in (payload or {}).get("providers") or []:
+            try:
+                pid = int(row.get("providerId"))
+            except (TypeError, ValueError):
+                continue
+            if row.get("rangeCapable") is not None:
+                out[pid] = bool(row.get("rangeCapable"))
+        return out
+
+    async def _record_failed_providers(self, store, provider_ids, *,
+                                       piece_cid="", network_mode="testnet") -> None:
+        """Record providers that were tried but did not commit.
+
+        A non-commit inside one round is timing, not proof a provider
+        lacks the piece (secondaries may still be pulling), so each
+        provider is first re-probed by PieceCID: one that serves the
+        piece with 206 ranges is recorded as a successful copy, and
+        only the rest earn a failure -- unverified, so a first miss
+        does not quarantine (see ReputationStore.record_outcome).
 
         Best-effort: reputation bookkeeping must never fail the upload.
         """
+        probe = await self._probe_piece_providers(piece_cid, network_mode) \
+            if piece_cid else {}
         for raw in provider_ids or []:
             try:
                 pid = int(raw)
             except (TypeError, ValueError):
                 continue
             try:
-                store.record_outcome(pid, success=False)
+                if probe.get(pid):
+                    store.record_outcome(pid, success=True)
+                    store.record_range(pid, capable=True)
+                    if piece_cid:
+                        store.record_copy(piece_cid, pid, range_capable=True)
+                else:
+                    store.record_outcome(pid, success=False, verified=False)
             except Exception as exc:  # pragma: no cover - defensive
                 logger.warning(
-                    "Could not record failure for provider %s: %s", pid, exc
+                    "Could not record outcome for provider %s: %s", pid, exc
                 )
 
     async def _top_up_to_target(self, *, result, file_to_upload, upload_metadata,
@@ -958,11 +993,21 @@ class UploadStep(ConditionalStep):
         piece_cid = str(result.get("pieceCid") or result.get("dealId") or "")
         initial = [dict(c) for c in (result.get("copies") or []) if isinstance(c, dict)]
 
-        # Learn from the initial round before topping up: providers that did
-        # not commit are recorded as failures (and quarantined), so the
-        # top-up picker skips them and the pool converges instead of
-        # re-picking the same dead SPs every run.
-        self._record_failed_providers(store, result.get("failedProviders"))
+        # Learn from the initial round before topping up: providers that
+        # did not commit are re-probed by PieceCID first (see
+        # _record_failed_providers), so a provider still pulling is
+        # credited, not quarantined and dropped from the pool.
+        network_mode = self._config.get("network_mode", "testnet")
+        await self._record_failed_providers(
+            store, result.get("failedProviders"),
+            piece_cid=piece_cid, network_mode=network_mode)
+        probe_cache: dict = {}
+
+        async def probe_copy(pid: int):
+            if not probe_cache:
+                probe_cache.update(await self._probe_piece_providers(
+                    piece_cid, network_mode))
+            return probe_cache.get(pid)
 
         async def upload_batch(pids: List[int]):
             # One multi-provider call for the whole round: the wrapper's
@@ -981,7 +1026,8 @@ class UploadStep(ConditionalStep):
             replication = await top_up_replication(
                 initial_copies=initial, target=target_copies,
                 min_copies=min_copies, candidates=candidates, store=store,
-                upload_batch=upload_batch, piece_cid=piece_cid, exclude=exclude_ids)
+                upload_batch=upload_batch, piece_cid=piece_cid, exclude=exclude_ids,
+                probe_copy=probe_copy)
         except MinCopiesNotMet as exc:
             raise RuntimeError(str(exc)) from exc
         merged = dict(result)
@@ -1124,7 +1170,7 @@ class UploadStep(ConditionalStep):
             # reputation (unless this is a wallet/balance problem, which is
             # not the providers' fault).
             if store is not None and not self._is_insufficient_balance_error(e):
-                self._record_failed_providers(store, initial_provider_ids)
+                await self._record_failed_providers(store, initial_provider_ids)
             raise RuntimeError(f"Upload to Filecoin failed: {e}") from e
 
         if target_copies > 1 and store is not None:

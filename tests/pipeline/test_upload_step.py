@@ -842,8 +842,8 @@ class TestHighReplicationTopUp:
 
         store = ReputationStore(db)
         try:
-            assert store.is_quarantined(2)
-            assert store.is_quarantined(3)
+            assert not store.is_quarantined(2)  # first unverified miss
+            assert not store.is_quarantined(3)
             # Provider 1 committed -> success, not quarantined.
             assert not store.is_quarantined(1)
         finally:
@@ -893,7 +893,7 @@ class TestHighReplicationTopUp:
 
         store = ReputationStore(db)
         try:
-            assert store.is_quarantined(2)
-            assert store.is_quarantined(3)
+            assert not store.is_quarantined(2)  # first unverified miss
+            assert not store.is_quarantined(3)
         finally:
             store.close()

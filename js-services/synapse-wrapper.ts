@@ -589,17 +589,25 @@ function isPieceCid(cid: string): boolean {
 }
 
 function assertFocUploadCommitted(uploadResult: UploadExecutionResult): void {
-  if (!uploadResult.complete) {
+  // `complete` is SDK arithmetic (copies == requested target), not a
+  // verdict on the copies that did commit. A partial round still yields
+  // a retrievable, content-addressed piece, so only zero committed
+  // copies is a hard failure; Python decides degraded success and
+  // re-probes the non-committing providers by PieceCID.
+  const copies = uploadResult.copies ?? [];
+  if (copies.length === 0) {
     const failedCount = uploadResult.failedAttempts?.length ?? 0;
     throw new Error(
-      `FOC upload incomplete (complete=false, failedAttempts=${failedCount}). ` +
+      `FOC upload returned zero copies (complete=false, failedAttempts=${failedCount}) — ` +
+        'piece was not committed to warm storage on FVM. ' +
         'Wallet may lack tFIL/USDFC or PDP commit did not finish.'
     );
   }
-  const copies = uploadResult.copies ?? [];
-  if (copies.length === 0) {
-    throw new Error(
-      'FOC upload returned zero copies — piece was not committed to warm storage on FVM'
+  if (!uploadResult.complete) {
+    console.error(
+      `[synapse-wrapper] FOC upload degraded: ${copies.length} copy(ies) committed, ` +
+        `${uploadResult.failedAttempts?.length ?? 0} attempt(s) did not; ` +
+        'accepting partial commit for PieceCID re-probe downstream.'
     );
   }
 }
