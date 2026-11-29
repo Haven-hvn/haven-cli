@@ -39,13 +39,6 @@ haven upload video.mp4
 haven run
 ```
 
-### Launch TUI (Optional)
-
-```bash
-# Start the Terminal User Interface for real-time monitoring
-haven-tui
-```
-
 ## Data Format Standardization
 
 haven-cli now uses the Haven Cross-Application Data Format, ensuring full compatibility with:
@@ -89,14 +82,6 @@ For detailed format documentation, see [Arkiv Data Format](docs/ARKIV_FORMAT.md)
 - [Arkiv Data Format](docs/ARKIV_FORMAT.md) - Data format specification
 - [Migration Notes](docs/MIGRATION_NOTES.md) - Format migration guide
 - [Troubleshooting](docs/troubleshooting.md) - Common issues and solutions
-
-### Haven TUI
-
-- [TUI User Guide](docs/tui-user-guide.md) - Complete guide to the Terminal User Interface
-- [Keyboard Shortcuts](docs/keyboard-shortcuts.md) - Reference for all keyboard shortcuts
-- [TUI Architecture](docs/tui-architecture.md) - Technical architecture documentation
-- [TUI Troubleshooting](docs/tui-troubleshooting.md) - TUI-specific troubleshooting
-- [TUI FAQ](docs/tui-faq.md) - Frequently asked questions about the TUI
 
 ## Requirements
 

@@ -75,13 +75,8 @@ icp = [
     "vetkd_py==0.1.0",
     "icp-py-core==2.3.1",
 ]
-tui = [
-    "textual==8.2.8",
-    "plotille==6.0.5",
-    "tomli==2.5.0",
-]
 all = [
-    "haven-cli[media,vlm,blockchain,icp,tui]",
+    "haven-cli[media,vlm,blockchain,icp]",
 ]
 dev = [
     "icp-py-core==2.3.1",
@@ -96,7 +91,6 @@ dev = [
 
 [project.scripts]
 haven = "haven_cli.main:app"
-haven-tui = "haven_tui.app:main"
 
 [project.urls]
 Documentation = "https://github.com/haven/haven-cli#readme"
@@ -104,7 +98,7 @@ Issues = "https://github.com/haven/haven-cli/issues"
 Source = "https://github.com/haven/haven-cli"
 
 [tool.hatch.build.targets.wheel]
-packages = ["haven_cli", "haven_tui"]
+packages = ["haven_cli"]
 
 [tool.hatch.metadata]
 allow-direct-references = true

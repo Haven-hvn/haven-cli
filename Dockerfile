@@ -1,4 +1,4 @@
-# Dockerfile for Haven CLI and TUI
+# Dockerfile for Haven CLI
 # 
 # Build:
 #   docker build -t haven-cli .
@@ -6,11 +6,8 @@
 # Run CLI:
 #   docker run -it --rm haven-cli haven --help
 #
-# Run TUI:
-#   docker run -it --rm haven-cli haven-tui
-#
 # With volume for config:
-#   docker run -it --rm -v ~/.config/haven:/root/.config/haven haven-cli haven-tui
+#   docker run -it --rm -v ~/.config/haven:/root/.config/haven haven-cli haven --help
 
 FROM python:3.14-slim
 
@@ -32,15 +29,14 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY wheels/ ./wheels/
 
-# Install the package with TUI support
-RUN pip install --no-cache-dir -e ".[tui]"
+# Install the package
+RUN pip install --no-cache-dir -e .
 
 # Copy the application code
 COPY haven_cli/ ./haven_cli/
-COPY haven_tui/ ./haven_tui/
 
 # Reinstall to include the copied source
-RUN pip install --no-cache-dir -e ".[tui]"
+RUN pip install --no-cache-dir -e .
 
 # Create config directory
 RUN mkdir -p /root/.config/haven

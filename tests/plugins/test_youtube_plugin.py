@@ -604,7 +604,7 @@ class TestYouTubePluginProgressTracking:
     
     def test_report_progress_with_tracker(self, plugin, mock_tracker):
         """Test _report_progress calls tracker when set."""
-        from haven_tui.data.download_tracker import DownloadProgress, DownloadStatus
+        from haven_cli.services.download_tracker import DownloadProgress, DownloadStatus
         
         plugin.set_progress_tracker(mock_tracker)
         
@@ -620,7 +620,7 @@ class TestYouTubePluginProgressTracking:
     
     def test_report_progress_without_tracker(self, plugin):
         """Test _report_progress does nothing when tracker not set."""
-        from haven_tui.data.download_tracker import DownloadProgress, DownloadStatus
+        from haven_cli.services.download_tracker import DownloadProgress, DownloadStatus
         
         progress = DownloadProgress(
             source_id="test123",
@@ -634,7 +634,7 @@ class TestYouTubePluginProgressTracking:
     @pytest.mark.asyncio
     async def test_report_failure_with_tracker(self, plugin, mock_tracker, sample_source):
         """Test _report_failure reports to tracker when set."""
-        from haven_tui.data.download_tracker import DownloadStatus
+        from haven_cli.services.download_tracker import DownloadStatus
         
         plugin.set_progress_tracker(mock_tracker)
         
@@ -738,13 +738,13 @@ class TestYouTubeProgressAdapterUsage:
     """Test integration with YouTubeProgressAdapter."""
     
     def test_progress_adapter_import(self):
-        """Test that YouTubeProgressAdapter can be imported from haven_tui."""
-        from haven_tui.data.download_tracker import YouTubeProgressAdapter
+        """Test that YouTubeProgressAdapter can be imported from haven_cli.services."""
+        from haven_cli.services.download_tracker import YouTubeProgressAdapter
         assert YouTubeProgressAdapter is not None
     
     def test_progress_adapter_converts_ytdlp_data(self):
         """Test that adapter correctly converts yt-dlp progress data."""
-        from haven_tui.data.download_tracker import (
+        from haven_cli.services.download_tracker import (
             YouTubeProgressAdapter, DownloadProgressTracker, DownloadStatus
         )
         

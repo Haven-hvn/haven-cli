@@ -14,7 +14,7 @@ import pytest
 from datetime import datetime, timezone
 from unittest.mock import Mock, MagicMock, patch
 
-from haven_tui.data.download_tracker import (
+from haven_cli.services.download_tracker import (
     DownloadStatus,
     DownloadProgress,
     DownloadProgressTracker,

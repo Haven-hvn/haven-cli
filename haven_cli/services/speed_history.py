@@ -112,7 +112,7 @@ class SpeedHistoryService:
         # Define sync wrappers for async handlers.
         #
         # Canonical payload keys (must match the production emitters):
-        #   * DOWNLOAD_PROGRESS — see ``haven_tui/data/download_tracker.py``:
+        #   * DOWNLOAD_PROGRESS — see ``haven_cli/services/download_tracker.py``:
         #       download_rate, progress_percent, downloaded_bytes
         #   * ENCRYPT_PROGRESS  — see ``build_encrypt_progress_payload``:
         #       encrypt_speed, progress_percent, bytes_processed

@@ -44,7 +44,7 @@ from haven_cli.database.repositories import RepositoryFactory
 
 # Lazy imports to avoid circular dependency
 if TYPE_CHECKING:
-    from haven_tui.data.download_tracker import DownloadProgressTracker, BitTorrentProgressAdapter
+    from haven_cli.services.download_tracker import DownloadProgressTracker, BitTorrentProgressAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -1288,7 +1288,7 @@ class BitTorrentPlugin(ArchiverPlugin):
             if self._progress_tracker:
                 try:
                     # Lazy import to avoid circular dependency
-                    from haven_tui.data.download_tracker import BitTorrentProgressAdapter
+                    from haven_cli.services.download_tracker import BitTorrentProgressAdapter
                     
                     # Get or create adapter for this torrent
                     if infohash not in self._adapters:
