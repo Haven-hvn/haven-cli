@@ -13,7 +13,10 @@ import {
   probeRangeCapability,
   resolveReuseDataSetId,
   resolveReuseDataSetIds,
+  parseProviderIds,
   synapseCopies,
+  synapseExcludeProviderIds,
+  synapseMinCopies,
   synapseProviderIds,
 } from './synapse-wrapper.ts';
 
@@ -119,22 +122,30 @@ Deno.test('upload tops up Filecoin Pay runway before readiness check', () => {
   assertEquals(buildStorageFundingOptions(18505657, true, 0).newDataSetCount, 0);
 });
 
-Deno.test('synapseCopies defaults to 2 distinct providers, env overrides', () => {
+Deno.test('synapseCopies defaults to 1, env overrides', () => {
   const prevCopies = Deno.env.get('HAVEN_SYNAPSE_COPIES');
   const prevProviders = Deno.env.get('HAVEN_SYNAPSE_PROVIDER_IDS');
   try {
     Deno.env.delete('HAVEN_SYNAPSE_COPIES');
-    assertEquals(synapseCopies(), 2);
-    Deno.env.set('HAVEN_SYNAPSE_COPIES', '1');
     assertEquals(synapseCopies(), 1);
+    Deno.env.set('HAVEN_SYNAPSE_COPIES', '15');
+    assertEquals(synapseCopies(), 15);
     Deno.env.set('HAVEN_SYNAPSE_COPIES', '3');
     assertEquals(synapseCopies(), 3);
     Deno.env.set('HAVEN_SYNAPSE_COPIES', 'garbage');
-    assertEquals(synapseCopies(), 2);
+    assertEquals(synapseCopies(), 1);
+    assertEquals(synapseMinCopies(), 1);
+    Deno.env.set('HAVEN_SYNAPSE_MIN_COPIES', '5');
+    assertEquals(synapseMinCopies(), 5);
+    Deno.env.delete('HAVEN_SYNAPSE_MIN_COPIES');
     Deno.env.delete('HAVEN_SYNAPSE_PROVIDER_IDS');
     assertEquals(synapseProviderIds(), []);
     Deno.env.set('HAVEN_SYNAPSE_PROVIDER_IDS', '9, 4');
     assertEquals(synapseProviderIds(), [9n, 4n]);
+    Deno.env.set('HAVEN_SYNAPSE_EXCLUDE_PROVIDER_IDS', '2, x, 7');
+    assertEquals(synapseExcludeProviderIds(), [2n, 7n]);
+    Deno.env.delete('HAVEN_SYNAPSE_EXCLUDE_PROVIDER_IDS');
+    assertEquals(parseProviderIds(['9', 4, 'nope']), [9n, 4n]);
   } finally {
     for (const [key, prev] of [['HAVEN_SYNAPSE_COPIES', prevCopies], ['HAVEN_SYNAPSE_PROVIDER_IDS', prevProviders]] as const) {
       if (prev === undefined) Deno.env.delete(key);

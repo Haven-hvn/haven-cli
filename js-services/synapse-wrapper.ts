@@ -46,6 +46,10 @@ import {
   type resolvePieceUrl as ResolvePieceUrlTypes,
 } from '@filoz/synapse-core/piece';
 import { CID } from 'multiformats/cid';
+import { paginate, spRegistry } from '@filoz/synapse-core';
+import { calibration, mainnet } from '@filoz/synapse-core/chains';
+import * as SP from '@filoz/synapse-core/sp';
+import { createPublicClient, http } from 'viem';
 
 import {
   carFileByteLength,
@@ -197,6 +201,7 @@ declare const Deno: {
   };
   exit(code?: number): never;
   remove(path: string): Promise<void>;
+  mkdir(path: string, options?: { recursive?: boolean }): Promise<void>;
 };
 
 // Filecoin upload size limits
@@ -254,6 +259,7 @@ export interface SynapseWrapper {
   ): Promise<SynapseUploadResult>;
   getStatus(params: Record<string, unknown>): Promise<SynapseStatusResult>;
   listDataSets(params: Record<string, unknown>): Promise<Record<string, unknown>[]>;
+  listProviders(params: Record<string, unknown>): Promise<Record<string, unknown>>;
   terminateDataSet(params: Record<string, unknown>): Promise<Record<string, unknown>>;
   getCid(params: Record<string, unknown>): Promise<{ cid: string }>;
   download(
@@ -364,14 +370,12 @@ export function buildStorageFundingOptions(
 }
 
 /**
- * Copies default to 2 distinct providers: consumers retrieve with
- * foc-cache's multi-provider engine, which stripes Range requests across
- * every SP holding the piece (measured ~2.6x over a single SP). Each
- * provider's data set is reused across uploads, so the extra fixed lockup
- * is paid once per provider, not per video. HAVEN_SYNAPSE_COPIES (sourced
- * from config.toml) overrides; set 1 for the cheapest single-source shape.
+ * Default is 1 copy (reputation-driven high replication): the top-up
+ * loop does nothing at 1. Operators raise HAVEN_SYNAPSE_COPIES (sourced
+ * from config.toml) to 15+ for fast retrieval; providers are then picked
+ * by reputation from all registered providers and 206-verified.
  */
-export const DEFAULT_SYNAPSE_COPIES = 2;
+export const DEFAULT_SYNAPSE_COPIES = 1;
 
 export function synapseCopies(): number {
   const raw = (Deno.env.get('HAVEN_SYNAPSE_COPIES') ?? '').trim();
@@ -381,13 +385,51 @@ export function synapseCopies(): number {
     : DEFAULT_SYNAPSE_COPIES;
 }
 
-/** Pinned provider IDs from HAVEN_SYNAPSE_PROVIDER_IDS; empty = smart-select. */
-export function synapseProviderIds(): bigint[] {
-  return (Deno.env.get('HAVEN_SYNAPSE_PROVIDER_IDS') ?? '')
-    .split(',')
-    .map((s) => s.trim())
+export function synapseMinCopies(): number {
+  const raw = (Deno.env.get('HAVEN_SYNAPSE_MIN_COPIES') ?? '').trim();
+  const parsed = Number(raw);
+  return raw !== '' && Number.isFinite(parsed) && parsed > 0
+    ? Math.floor(parsed)
+    : 1;
+}
+
+/** Parse a comma list or array of provider IDs into bigints. */
+export function parseProviderIds(
+  raw: string | readonly (string | number | bigint)[] | undefined
+): bigint[] {
+  const parts = typeof raw === 'string' ? raw.split(',') : raw ?? [];
+  return parts
+    .map((s) => String(s).trim())
     .filter((s) => /^\d+$/.test(s))
     .map((s) => BigInt(s));
+}
+
+/** Pinned provider IDs from HAVEN_SYNAPSE_PROVIDER_IDS; empty = reputation pick. */
+export function synapseProviderIds(): bigint[] {
+  return parseProviderIds(Deno.env.get('HAVEN_SYNAPSE_PROVIDER_IDS') ?? '');
+}
+
+/** Excluded provider IDs from HAVEN_SYNAPSE_EXCLUDE_PROVIDER_IDS. */
+export function synapseExcludeProviderIds(): bigint[] {
+  return parseProviderIds(Deno.env.get('HAVEN_SYNAPSE_EXCLUDE_PROVIDER_IDS') ?? '');
+}
+
+/** Dedicated temp-CAR dir from HAVEN_CAR_TEMP_DIR; undefined = OS tmpdir. */
+export function carTempDir(): string | undefined {
+  const raw = (Deno.env.get('HAVEN_CAR_TEMP_DIR') ?? '').trim();
+  return raw !== '' ? raw : undefined;
+}
+
+async function carCreateOptions(logger: Logger): Promise<CreateCarOptions> {
+  const tempDir = carTempDir();
+  if (tempDir) {
+    try {
+      await Deno.mkdir(tempDir, { recursive: true });
+    } catch {
+      // Builder will surface a real error if the dir is unusable.
+    }
+  }
+  return { logger, ...(tempDir ? { tempDir } : {}) };
 }
 
 export interface ExistingDataSetInfo {
@@ -568,6 +610,8 @@ class SynapseWrapperImpl implements SynapseWrapper {
   private _privateKey = '';
   private _rpcUrl = '';
   private _synapse: Synapse | null = null;
+  private _networkMode = 'testnet';
+  private _providerCache: { at: number; providers: Record<string, unknown>[] } | null = null;
   private _logger = createLogger();
 
   get isConnected(): boolean {
@@ -606,6 +650,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
     this._endpoint = endpoint;
     this._privateKey = privateKey;
     this._rpcUrl = rpcUrl;
+    this._networkMode = networkMode;
 
     // Test connection by pinging the endpoint
     try {
@@ -870,8 +915,8 @@ class SynapseWrapperImpl implements SynapseWrapper {
       dispose: async () => {
         try {
           await unixfsCarBuilder.cleanup(carBuildResult.carPath, this._logger);
-        } catch {
-          // Ignore cleanup errors
+        } catch (e) {
+          console.error(`[synapse-wrapper] temp CAR disposal failed for ${carBuildResult.carPath}: ${String(e)}`);
         }
       },
     };
@@ -901,8 +946,8 @@ class SynapseWrapperImpl implements SynapseWrapper {
       dispose: async () => {
         try {
           await unixfsCarBuilder.cleanup(carBuildResult.carPath, this._logger);
-        } catch {
-          // Ignore cleanup errors
+        } catch (e) {
+          console.error(`[synapse-wrapper] temp CAR disposal failed for ${carBuildResult.carPath}: ${String(e)}`);
         }
       },
     };
@@ -987,9 +1032,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
       });
 
       // Prepare CAR stream (zero-temp-file single-block stream for small files, chunked UnixFS above)
-      const createCarOptions: CreateCarOptions = {
-        logger: this._logger,
-      };
+      const createCarOptions: CreateCarOptions = await carCreateOptions(this._logger);
 
       const carBuild = await this.prepareCarForUpload(filePath, createCarOptions);
 
@@ -1013,8 +1056,16 @@ class SynapseWrapperImpl implements SynapseWrapper {
       // Reuse an existing live data set when one qualifies, so uploads
       // share one fixed lockup instead of paying it per video. Fail open:
       // if the lookup errors, fall back to creating a new data set.
-      const pinnedProviders = synapseProviderIds();
-      const copyTarget = synapseCopies();
+      const uploadArgs = uploadParams as unknown as Record<string, unknown>;
+      const pinnedProviders = uploadArgs.providerIds != null
+        ? parseProviderIds(uploadArgs.providerIds as (string | number)[])
+        : synapseProviderIds();
+      const excludeProviders = uploadArgs.excludeProviderIds != null
+        ? parseProviderIds(uploadArgs.excludeProviderIds as (string | number)[])
+        : synapseExcludeProviderIds();
+      const copyTarget = typeof uploadArgs.copies === 'number' && uploadArgs.copies > 0
+        ? Math.floor(uploadArgs.copies)
+        : synapseCopies();
       let reuseDataSetIds: bigint[] | undefined;
       try {
         const existing = await (synapse.storage as unknown as {
@@ -1116,7 +1167,9 @@ class SynapseWrapperImpl implements SynapseWrapper {
           3,
           18000000,
           reuseDataSetIds,
-          copyTarget
+          copyTarget,
+          pinnedProviders,
+          excludeProviders
         );
       } finally {
         // Clean up temp CAR file if one was created (no-op for streaming single-block)
@@ -1190,6 +1243,12 @@ class SynapseWrapperImpl implements SynapseWrapper {
         dealId: pieceCid,
         complete: uploadResult.complete,
         copyCount: copies.length,
+        targetCopies: copyTarget,
+        committedCopies: distinctProviderCount,
+        failedProviders: pinnedProviders
+          .map(String)
+          .filter((id) => !copies.some((c) =>
+            String((c as unknown as Record<string, unknown>).providerId ?? '') === id)),
         distinctProviderCount,
         rangeCapableCopyCount,
         copies: copies.map((copy, index) => {
@@ -1274,7 +1333,9 @@ class SynapseWrapperImpl implements SynapseWrapper {
     maxRetries: number = 3,
     timeoutMs: number = 18000000, // 30 minutes per attempt
     reuseDataSetIds?: bigint[],
-    copyTarget: number = synapseCopies()
+    copyTarget: number = synapseCopies(),
+    providerIdsOverride?: bigint[],
+    excludeProviderIds: bigint[] = []
   ): Promise<UploadExecutionResult> {
     let lastError: Error | null = null;
     
@@ -1313,7 +1374,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
         // providerIds/copies for that upload (they are mutually exclusive
         // in filecoin-pin). Some calibration SPs accept commits but never
         // advertise on IPNI, which fails post-upload verification.
-        const pinnedProviders = synapseProviderIds();
+        const pinnedProviders = providerIdsOverride ?? synapseProviderIds();
         const uploadPromise = executeUpload(synapse, stream, rootCid, {
           logger: this._logger,
           contextId: filePath.split('/').pop() || 'upload',
@@ -1322,6 +1383,9 @@ class SynapseWrapperImpl implements SynapseWrapper {
             : {
                 copies: copyTarget,
                 ...(pinnedProviders.length > 0 ? { providerIds: pinnedProviders } : {}),
+                ...(excludeProviderIds.length > 0
+                  ? { excludeProviderIds }
+                  : {}),
               }),
           onProgress: (event: { type: string; data?: Record<string, unknown> }) => {
             // filecoin-pin 0.21+ UploadProgressEvents (legacy on* names kept for safety)
@@ -1438,6 +1502,49 @@ class SynapseWrapperImpl implements SynapseWrapper {
       `This may be due to network congestion or RPC issues. ` +
       `Consider increasing timeout or checking Filecoin network status.`
     );
+  }
+
+  /**
+   * List all registered active PDP providers (cached ~1h), each with a
+   * parallel preflight: ``/pdp/ping`` reachability and, when a pieceCid
+   * is given, a ``/piece/{cid}`` range probe. Reputation selection in
+   * Python consumes this; dead registry entries are filtered there by
+   * ``reachable``.
+   */
+  async listProviders(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const now = Date.now();
+    const pieceCid = typeof params.pieceCid === 'string' ? params.pieceCid : '';
+    if (!pieceCid && this._providerCache && now - this._providerCache.at < 3_600_000) {
+      return { providers: this._providerCache.providers, cached: true };
+    }
+    const networkMode = typeof params.networkMode === 'string'
+      ? params.networkMode
+      : this._networkMode;
+    const chain = networkMode === 'mainnet' ? mainnet : calibration;
+    const client = createPublicClient({ chain: chain as never, transport: http() });
+    const registered = await Array.fromAsync(
+      paginate(({ cursor }) => spRegistry.getPDPProviders(client as never, { cursor })),
+    );
+    const providers = await Promise.all(registered.map(async (p) => {
+      const url = p.pdp.serviceURL;
+      let reachable = false;
+      try {
+        reachable = await SP.isReachable(url, { timeout: 12000 });
+      } catch { /* unreachable */ }
+      let rangeCapable: boolean | undefined;
+      if (pieceCid && url) {
+        const probe = await probeRangeCapability(`${url.replace(/\/$/, '')}/piece/${pieceCid}`);
+        rangeCapable = probe.rangeCapable;
+      }
+      return {
+        providerId: String(p.id),
+        serviceUrl: url,
+        reachable,
+        ...(rangeCapable !== undefined ? { rangeCapable } : {}),
+      } as Record<string, unknown>;
+    }));
+    if (!pieceCid) this._providerCache = { at: now, providers };
+    return { providers, cached: false };
   }
 
   /**
@@ -1608,9 +1715,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
     }
 
     // Create CAR file to get the CID
-    const createCarOptions: CreateCarOptions = {
-      logger: this._logger,
-    };
+    const createCarOptions: CreateCarOptions = await carCreateOptions(this._logger);
 
     try {
       if (await shouldPackSingleBlock(filePath)) {
@@ -1811,9 +1916,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
     }
 
     // Create CAR file
-    const createCarOptions: CreateCarOptions = {
-      logger: this._logger,
-    };
+    const createCarOptions: CreateCarOptions = await carCreateOptions(this._logger);
 
     try {
       const carBuild = await this.buildCarSmart(filePath, createCarOptions);

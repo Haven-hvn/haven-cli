@@ -160,8 +160,12 @@ class CleanupStep(ConditionalStep):
         Returns:
             StepResult with cleanup details
         """
-        self._files_deleted = []
-        self._files_missing = []
+        # Local state only: step instances are shared across concurrent
+        # pipelines, so per-run lists must not live on ``self``.
+        self._files_deleted = files_deleted = []
+        self._files_missing = files_missing = []
+        self._files_failed: List[str] = []
+        files_failed = self._files_failed
         self._bytes_freed = 0
         
         # Emit cleanup started event
@@ -175,7 +179,8 @@ class CleanupStep(ConditionalStep):
             
             logger.info(f"Starting cleanup for {len(files_to_cleanup)} files: {files_to_cleanup}")
             
-            # Delete each file
+            # Delete each file (terminal point: upload verified, sync
+            # reads no file bytes, so every byproduct is waste here)
             for file_path in files_to_cleanup:
                 await self._delete_file(file_path)
             
@@ -203,10 +208,12 @@ class CleanupStep(ConditionalStep):
             
             return StepResult.ok(
                 self.name,
-                files_deleted=self._files_deleted,
-                files_missing=self._files_missing,
+                files_deleted=files_deleted,
+                files_missing=files_missing,
+                files_failed=files_failed,
                 bytes_freed=self._bytes_freed,
                 files_count=len(files_to_cleanup),
+                partial=bool(files_failed),
             )
             
         except Exception as e:
@@ -258,7 +265,12 @@ class CleanupStep(ConditionalStep):
             files_to_cleanup.append(context.encrypted_video_path)
             logger.debug(f"Adding encrypted video to cleanup: {context.encrypted_video_path}")
         
-        # 3. Encryption metadata file (if encryption was performed)
+        # 3. VLM AI.json byproduct (its CID is already uploaded by now)
+        if getattr(context, "ai_json_path", None):
+            files_to_cleanup.append(context.ai_json_path)
+            logger.debug(f"Adding AI.json to cleanup: {context.ai_json_path}")
+
+        # 4. Encryption metadata file (if encryption was performed)
         if context.encryption_metadata and context.encryption_metadata.ciphertext:
             # Metadata file is typically at ciphertext_path + ".meta" or derived from it
             metadata_path = self._get_metadata_path(context)
@@ -327,6 +339,7 @@ class CleanupStep(ConditionalStep):
             
             if not path.is_file():
                 logger.warning(f"Path is not a file, skipping: {file_path}")
+                self._files_failed.append(file_path)
                 return
             
             # Get file size before deletion for reporting
@@ -345,9 +358,11 @@ class CleanupStep(ConditionalStep):
             
         except PermissionError:
             logger.warning(f"Permission denied deleting file: {file_path}")
+            self._files_failed.append(file_path)
             console.print(f"[yellow]⚠[/yellow] Cleanup: Permission denied for {path.name}")
         except OSError as e:
             logger.warning(f"Error deleting file {file_path}: {e}")
+            self._files_failed.append(file_path)
     
     def _format_bytes(self, size_bytes: int) -> str:
         """Format bytes in human-readable format.

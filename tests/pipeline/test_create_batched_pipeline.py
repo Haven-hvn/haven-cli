@@ -156,3 +156,16 @@ class TestEnvVarOverrideEndToEnd:
         )
         assert accumulator._flush_timeout == 12.5
         assert accumulator._max_pending == 77
+
+
+class TestBatchedPipelineCleanupFlag:
+    def test_cleanup_enabled_threaded_from_pipeline_config(self):
+        manager, _, _ = create_batched_pipeline(
+            config={"pipeline": PipelineConfig(cleanup_enabled=True)})
+        cleanup = next(s for s in manager.steps if s.name == "cleanup")
+        assert cleanup._config["cleanup_enabled"] is True
+
+    def test_cleanup_disabled_by_default(self):
+        manager, _, _ = create_batched_pipeline(config={})
+        cleanup = next(s for s in manager.steps if s.name == "cleanup")
+        assert cleanup._config["cleanup_enabled"] is False

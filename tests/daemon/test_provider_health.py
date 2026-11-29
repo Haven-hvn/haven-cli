@@ -143,3 +143,49 @@ class TestLoop:
         deps = HealthDeps(lookup_latest=lambda: None)
         await provider_health_loop(deps, interval_seconds=0)
         assert "disabled" in caplog.text
+
+
+class TestReverifyCopies:
+    @pytest.mark.asyncio
+    async def test_dead_copy_marked_and_rereplicated(self, tmp_path):
+        from haven_cli.daemon.provider_health import reverify_copies
+        from haven_cli.services.reputation import ReputationStore
+
+        store = ReputationStore(tmp_path / "reputation.db")
+        store.record_copy("bafkzcibx", 1, data_set_id="10", range_capable=True)
+        store.record_copy("bafkzcibx", 2, data_set_id="11", range_capable=True)
+
+        async def probe_copy(pid):
+            return pid == 1
+
+        async def replicate_one():
+            return {"providerId": "3", "dataSetId": "12", "rangeCapable": True}
+
+        summary = await reverify_copies(
+            store, "bafkzcibx", probe_copy=probe_copy, target=2,
+            replicate_one=replicate_one)
+        assert summary["dead_providers"] == [2]
+        assert summary["replicated_providers"] == [3]
+        assert summary["live_range_capable"] == 2
+        assert store.is_quarantined(2)
+        store.close()
+
+    @pytest.mark.asyncio
+    async def test_all_live_no_replication(self, tmp_path):
+        from haven_cli.daemon.provider_health import reverify_copies
+        from haven_cli.services.reputation import ReputationStore
+
+        store = ReputationStore(tmp_path / "reputation.db")
+        store.record_copy("bafkzcibx", 1, data_set_id="10", range_capable=True)
+        calls = []
+
+        async def replicate_one():
+            calls.append(1)
+            return None
+
+        summary = await reverify_copies(
+            store, "bafkzcibx", probe_copy=lambda pid: True, target=1,
+            replicate_one=replicate_one)
+        assert summary["dead_providers"] == []
+        assert calls == []
+        store.close()

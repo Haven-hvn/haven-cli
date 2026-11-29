@@ -771,6 +771,13 @@ class UploadStep(ConditionalStep):
             "epoch_fresh_dataset": epoch_fresh_dataset,
             "epoch_dataset_epoch": epoch_dataset_epoch,
             "wait_for_deal": self._config.get("wait_for_deal", False),
+            "synapse_copies": int(self._config.get("synapse_copies", 1) or 1),
+            "synapse_min_copies": int(self._config.get("synapse_min_copies", 1) or 1),
+            "synapse_provider_ids": list(self._config.get("synapse_provider_ids") or []),
+            "synapse_exclude_provider_ids": list(
+                self._config.get("synapse_exclude_provider_ids") or []),
+            "data_dir": self._config.get("data_dir"),
+            "reputation_db_path": self._config.get("reputation_db_path"),
             "rpc_url": rpc_url,
             "network_mode": filecoin_mode,
         }
@@ -816,6 +823,80 @@ class UploadStep(ConditionalStep):
             method, params, max_retries=max_retries, timeout=timeout
         )
     
+    def _reputation_store(self, config: Dict[str, Any]):
+        """Open the reputation SQLite store (data_dir/reputation.db)."""
+        from pathlib import Path
+
+        from haven_cli.services.reputation import ReputationStore
+
+        raw = config.get("reputation_db_path") or self._config.get("reputation_db_path")
+        if raw:
+            return ReputationStore(Path(str(raw)))
+        data_dir = config.get("data_dir") or self._config.get("data_dir")
+        base = Path(str(data_dir)) if data_dir else Path.cwd()
+        return ReputationStore(base / "reputation.db")
+
+    async def _list_provider_candidates(self, config: Dict[str, Any]) -> List[int]:
+        """All registered providers passing preflight (reachable != False)."""
+        try:
+            payload = await self._js_call_with_retry(
+                "synapse.listProviders",
+                {"networkMode": config.get("network_mode", "testnet")},
+                timeout=300.0, max_retries=1)
+        except Exception as exc:
+            logger.warning("Provider registry lookup failed (%s); top-up degraded", exc)
+            return []
+        ids: List[int] = []
+        for row in (payload or {}).get("providers") or []:
+            if row.get("reachable") is False:
+                continue
+            try:
+                ids.append(int(row.get("providerId")))
+            except (TypeError, ValueError):
+                continue
+        return ids
+
+    async def _top_up_to_target(self, *, result, file_to_upload, upload_metadata,
+                                target_copies, min_copies, candidates,
+                                exclude_ids, store):
+        """Run the top-up loop and merge its copies into ``result``."""
+        from haven_cli.services.replication import MinCopiesNotMet, top_up_replication
+
+        piece_cid = str(result.get("pieceCid") or result.get("dealId") or "")
+        initial = [dict(c) for c in (result.get("copies") or []) if isinstance(c, dict)]
+
+        async def upload_batch(pids: List[int]):
+            # One multi-provider call for the whole round: the wrapper's
+            # executeUpload streams to a primary and secondaries pull
+            # SP-to-SP, so CAR builds/uploads stay O(1) in len(pids).
+            payload = await self._js_call_with_retry(
+                "synapse.upload",
+                {"filePath": file_to_upload, "metadata": upload_metadata,
+                 "providerIds": list(pids), "copies": len(pids),
+                 "onProgress": False},
+                timeout=6000.0, max_retries=1)
+            return [c for c in (payload or {}).get("copies") or []
+                    if isinstance(c, dict)]
+
+        try:
+            replication = await top_up_replication(
+                initial_copies=initial, target=target_copies,
+                min_copies=min_copies, candidates=candidates, store=store,
+                upload_batch=upload_batch, piece_cid=piece_cid, exclude=exclude_ids)
+        except MinCopiesNotMet as exc:
+            raise RuntimeError(str(exc)) from exc
+        merged = dict(result)
+        merged["copies"] = replication.copies
+        merged["copyCount"] = len(replication.copies)
+        merged.update(replication.as_dict())
+        if replication.degraded:
+            logger.warning(
+                "Replication degraded: %s/%s range-capable copies "
+                "(failedProviders=%s)",
+                replication.range_capable_copy_count, target_copies,
+                replication.failed_providers)
+        return merged
+
     async def _upload_to_filecoin(
         self,
         video_path: str,
@@ -887,31 +968,72 @@ class UploadStep(ConditionalStep):
         await on_progress(STAGE_PREPARING, CAR_CREATION_PERCENT, 0, 0)
         
         logger.info(f"Starting Filecoin upload for: {file_to_upload}")
-        
+
+        # Reputation-driven high replication: explicit providerIds on
+        # every multi-copy upload (no SDK auto-selection). At target=1
+        # the legacy single-call shape is kept and no registry call is
+        # made. Initial batch over-provisions +20% for expected failures.
+        target_copies = max(1, int(config.get("synapse_copies", 1) or 1))
+        min_copies = max(1, int(config.get("synapse_min_copies", 1) or 1))
+        pinned_ids = [int(p) for p in (config.get("synapse_provider_ids") or [])]
+        exclude_ids = {int(p) for p in (config.get("synapse_exclude_provider_ids") or [])}
+        candidates: List[int] = list(pinned_ids)
+        initial_provider_ids: List[int] = list(pinned_ids)
+        store = None
+        if target_copies > 1:
+            store = self._reputation_store(config)
+            if not pinned_ids:
+                candidates = await self._list_provider_candidates(config)
+                import math
+
+                initial_provider_ids = store.pick_providers(
+                    candidates, math.ceil(target_copies * 1.2),
+                    exclude=exclude_ids)
+            elif len(initial_provider_ids) < target_copies:
+                initial_provider_ids = initial_provider_ids[:target_copies]
+
+        upload_metadata = {
+            "encrypted": encryption_metadata is not None,
+            "dataSetId": config.get("data_set_id"),
+            # Item 12: freshDataSet forces a new dataset for
+            # the first upload of a new AOL epoch.
+            "freshDataSet": "1" if config.get("epoch_fresh_dataset") else "0",
+        }
+        upload_params: Dict[str, Any] = {
+            "filePath": file_to_upload,
+            "metadata": upload_metadata,
+            "onProgress": True,
+        }
+        if target_copies > 1:
+            upload_params["copies"] = len(initial_provider_ids) or target_copies
+            if initial_provider_ids:
+                upload_params["providerIds"] = initial_provider_ids
+            if exclude_ids:
+                upload_params["excludeProviderIds"] = sorted(exclude_ids)
+
         try:
-            # Use a longer timeout for Filecoin upload (6000 seconds)
-            # Filecoin uploads typically take 60-120 seconds for small files
-            # Use max_retries=1 for upload since it's a long-running operation
             result = await self._js_call_with_retry(
                 "synapse.upload",
-                {
-                    "filePath": file_to_upload,
-                    "metadata": {
-                        "encrypted": encryption_metadata is not None,
-                        "dataSetId": config.get("data_set_id"),
-                        # Item 12: freshDataSet forces a new dataset for
-                        # the first upload of a new AOL epoch.
-                        "freshDataSet": "1" if config.get("epoch_fresh_dataset") else "0",
-                    },
-                    "onProgress": True,  # Enable progress notifications
-                },
+                upload_params,
                 timeout=6000.0,  # 100 minutes timeout for upload
                 max_retries=1,  # Only 1 retry for long uploads
             )
         except Exception as e:
             logger.error(f"Filecoin upload failed: {e}")
             raise RuntimeError(f"Upload to Filecoin failed: {e}") from e
-        
+
+        if target_copies > 1 and store is not None:
+            result = await self._top_up_to_target(
+                result=result,
+                file_to_upload=file_to_upload,
+                upload_metadata=upload_metadata,
+                target_copies=target_copies,
+                min_copies=min_copies,
+                candidates=candidates,
+                exclude_ids=exclude_ids,
+                store=store,
+            )
+
         await on_progress(STAGE_CONFIRMING, CONFIRMATION_PERCENT, 0, 0)
 
         from haven_cli.services.piece_cid import require_piece_cid
@@ -1042,6 +1164,11 @@ class UploadStep(ConditionalStep):
             "filecoin_uploaded_at": uploaded_at.isoformat(),
             "filecoin_service_provider": foc.service_provider or None,
             "foc_copy_count": foc.copy_count,
+            "target_copies": foc.target_copies,
+            "committed_copies": foc.committed_copies,
+            "range_capable_copy_count": foc.range_capable_copy_count,
+            "failed_providers": list(foc.failed_providers),
+            "replication_degraded": foc.degraded,
             # Item 9: provider-health verdict, persisted per video below.
             "foc_retrievable": retrievability_confirmed,
         }

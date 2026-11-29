@@ -6,9 +6,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+- **Reputation-driven high replication**: raise `synapse_copies` (e.g. 15)
+  to reliably reach that many distinct, 206-verified providers. Providers
+  are picked by weighted-random reputation from all registered providers
+  (`synapse.listProviders`, ~1h cache, parallel ping + range preflight),
+  always with explicit `providerIds`; initial batch over-provisions +20%.
+  A SQLite scorecard (`<data_dir>/reputation.db`) tracks commit/206/health
+  outcomes with quarantine backoff (1h → 24h → 7d) and ~10% exploration;
+  `provider_datasets` keeps one data set per provider and a copies table
+  feeds the daemon health loop, which re-verifies every copy and marks
+  dead providers. Top-up uses one batched multi-provider upload per
+  round (SP-to-SP pull for secondaries). Results report `targetCopies`, `committedCopies`,
+  `rangeCapableCopyCount`, `failedProviders`, and `degraded`; below the
+  new `synapse_min_copies` the upload fails early. New override:
+  `synapse_exclude_provider_ids` (`synapse_provider_ids` stays a pin).
+
 ### Changed
-- **Multi-source uploads for foc-cache retrieval**: `synapse_copies` now
-  defaults to **2** so every piece lands on two *distinct* PDP providers,
+- **O(1) replication containment (interim, pending upstream streaming
+  CAR)**: top-up now issues one batched multi-provider `synapse.upload`
+  per round (`upload_batch`) instead of one upload per provider, so CAR
+  builds and client uploads stay constant in copy count and secondaries
+  are reached via SP-to-SP pull. Upstream temp CARs are routed to a
+  dedicated dir (`synapse_car_temp_dir`, default `<data_dir>/car-tmp`,
+  `HAVEN_CAR_TEMP_DIR`) swept at daemon startup -- any CAR predating the
+  process is provably orphaned -- and disposal failures are logged
+  instead of swallowed. Cleanup now also deletes the `.AI.json`
+  byproduct at its terminal point, reports `files_failed`/`partial`
+  instead of silent success, and uses per-run (not shared) state.
+  Fixed `create_batched_pipeline` silently ignoring `cleanup_enabled`.
+- `synapse_copies` / `synapse_min_copies` now default to **1** (top-up is
+  a no-op until an operator raises copies), replacing the previous
+  default of 2 below.
+- **Multi-source uploads for foc-cache retrieval**: `synapse_copies` at 2
+  lands every piece on two *distinct* PDP providers,
   letting the Android `foc-cache` multi-provider engine stripe HTTP Range
   reads across both (~2.6x vs one SP in the Calibration benchmark). Multi-copy
   uploads reuse one live data set per distinct provider

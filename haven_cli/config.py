@@ -190,14 +190,21 @@ class PipelineConfig:
     upload_enabled: bool = True
     # Filecoin Onchain Cloud CDN (Filecoin Beam). Legacy withCDN=false uploads are not supported.
     filecoin_with_cdn: bool = True
-    # Synapse upload shape. Default 2 copies on *distinct* providers:
-    # consumers (foc-cache multi-provider engine) stripe HTTP Range reads
-    # across every SP holding the piece (~2.6x over one SP on Calibration).
-    # Each provider's data set is reused across uploads, so the second
-    # fixed lockup is paid once per provider, not per video. Set 1 for the
-    # cheapest single-source shape. Empty provider list = SDK smart-select.
-    synapse_copies: int = 2
+    # Synapse upload shape (reputation-driven high replication): target
+    # ``synapse_copies`` distinct, 206-verified providers chosen by
+    # reputation from all registered providers. Defaults are 1/1 so the
+    # top-up loop does nothing unless an operator raises copies for
+    # faster retrieval. ``synapse_min_copies`` is the committed floor:
+    # the upload step proceeds at >= min and fails early below it.
+    # Provider lists are manual overrides only; empty = reputation pick.
+    synapse_copies: int = 1
+    synapse_min_copies: int = 1
     synapse_provider_ids: List[int] = field(default_factory=list)
+    synapse_exclude_provider_ids: List[int] = field(default_factory=list)
+    # Dedicated dir for upstream temp CARs (filecoin-pin-add-*.car);
+    # empty = <data_dir>/car-tmp. Swept at daemon startup: any CAR
+    # predating the process is provably orphaned.
+    synapse_car_temp_dir: str = ""
     # Background provider/dataset health (partial plan item 9, second
     # half): the daemon probes the newest seeded piece through
     # ``synapse.getStatus`` once per interval and logs one line
@@ -385,8 +392,15 @@ def load_config(
     # Bridge reads these from the environment; config.toml is the durable
     # source so the upload shape survives without host-local haven.env vars.
     os.environ["HAVEN_SYNAPSE_COPIES"] = str(config.pipeline.synapse_copies)
+    os.environ["HAVEN_SYNAPSE_MIN_COPIES"] = str(config.pipeline.synapse_min_copies)
     os.environ["HAVEN_SYNAPSE_PROVIDER_IDS"] = ",".join(
         str(pid) for pid in config.pipeline.synapse_provider_ids
+    )
+    os.environ["HAVEN_SYNAPSE_EXCLUDE_PROVIDER_IDS"] = ",".join(
+        str(pid) for pid in config.pipeline.synapse_exclude_provider_ids
+    )
+    os.environ["HAVEN_CAR_TEMP_DIR"] = (
+        config.pipeline.synapse_car_temp_dir or str(config.data_dir / "car-tmp")
     )
 
     return config
@@ -578,10 +592,19 @@ def _load_from_env(config: HavenConfig, prefix: str) -> HavenConfig:
     if env_val := os.environ.get(f"{prefix}SYNAPSE_COPIES"):
         with suppress(ValueError):
             config.pipeline.synapse_copies = int(env_val)
+    if env_val := os.environ.get(f"{prefix}SYNAPSE_MIN_COPIES"):
+        with suppress(ValueError):
+            config.pipeline.synapse_min_copies = int(env_val)
     if env_val := os.environ.get(f"{prefix}SYNAPSE_PROVIDER_IDS"):
         config.pipeline.synapse_provider_ids = [
             int(part) for part in env_val.split(",") if part.strip().lstrip("-").isdigit()
         ]
+    if env_val := os.environ.get(f"{prefix}SYNAPSE_EXCLUDE_PROVIDER_IDS"):
+        config.pipeline.synapse_exclude_provider_ids = [
+            int(part) for part in env_val.split(",") if part.strip().lstrip("-").isdigit()
+        ]
+    if env_val := os.environ.get(f"{prefix}SYNAPSE_CAR_TEMP_DIR"):
+        config.pipeline.synapse_car_temp_dir = env_val
     if env_val := os.environ.get(f"{prefix}PROVIDER_HEALTH_INTERVAL"):
         with suppress(ValueError):
             config.pipeline.provider_health_interval = int(env_val)
@@ -792,8 +815,11 @@ def save_config(config: HavenConfig, path: Optional[Path] = None) -> None:
         f'nft_contract = "{config.pipeline.nft_contract or ""}"',
         f"upload_enabled = {str(config.pipeline.upload_enabled).lower()}",
         f"synapse_copies = {config.pipeline.synapse_copies}",
+        f"synapse_min_copies = {config.pipeline.synapse_min_copies}",
         "synapse_provider_ids = "
         + _format_toml_inline_array(list(config.pipeline.synapse_provider_ids)),
+        "synapse_exclude_provider_ids = "
+        + _format_toml_inline_array(list(config.pipeline.synapse_exclude_provider_ids)),
         f"provider_health_interval = {config.pipeline.provider_health_interval}",
         f"sync_enabled = {str(config.pipeline.sync_enabled).lower()}",
         f"cleanup_enabled = {str(config.pipeline.cleanup_enabled).lower()}",
@@ -1325,7 +1351,10 @@ def _config_to_dict(config: HavenConfig, mask_secrets: bool = True) -> dict[str,
             "nft_contract": config.pipeline.nft_contract,
             "upload_enabled": config.pipeline.upload_enabled,
             "synapse_copies": config.pipeline.synapse_copies,
+            "synapse_min_copies": config.pipeline.synapse_min_copies,
             "synapse_provider_ids": config.pipeline.synapse_provider_ids,
+            "synapse_exclude_provider_ids": config.pipeline.synapse_exclude_provider_ids,
+            "synapse_car_temp_dir": config.pipeline.synapse_car_temp_dir,
             "provider_health_interval": config.pipeline.provider_health_interval,
             "sync_enabled": config.pipeline.sync_enabled,
             "cleanup_enabled": config.pipeline.cleanup_enabled,

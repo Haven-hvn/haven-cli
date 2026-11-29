@@ -30,6 +30,10 @@ class FocUploadVerification:
     # HTTP Range reads across every distinct, 206-capable provider).
     distinct_provider_count: int = 0
     range_capable_copy_count: int = 0
+    target_copies: int = 0
+    committed_copies: int = 0
+    failed_providers: tuple[str, ...] = ()
+    degraded: bool = False
 
 
 def _copy_count(copies: Sequence[object] | None) -> int:
@@ -116,6 +120,15 @@ def verify_foc_upload_js_result(
             result.get("rangeCapableCopyCount"),
             sum(1 for c in copies if c.get("rangeCapable") is True),
         ),
+        target_copies=_int_or(result.get("targetCopies"), _copy_count(copies)),
+        committed_copies=_int_or(
+            result.get("committedCopies"),
+            len({str(c.get("providerId") or "") for c in copies}),
+        ),
+        failed_providers=tuple(
+            str(p) for p in (result.get("failedProviders") or [])
+        ),
+        degraded=bool(result.get("degraded", False)),
     )
 
 

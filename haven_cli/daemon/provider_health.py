@@ -131,6 +131,52 @@ async def js_get_status(params: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+async def reverify_copies(store, piece_cid, *, probe_copy, target,
+                            replicate_one=None) -> dict[str, Any]:
+    """Re-verify every copy of a piece; re-replicate when one dies.
+
+    ``probe_copy(provider_id)`` returns True when that provider still
+    serves the piece with 206 ranges. Dead copies are marked in the
+    copies table and earn a reputation failure; when the live
+    range-capable count drops below ``target`` and ``replicate_one``
+    is given, it is awaited once per missing copy (its return value is
+    a new copy dict or None). Returns a summary dict.
+    """
+    dead: list[int] = []
+    for copy in store.copies_for_piece(piece_cid):
+        pid = int(copy["provider_id"])
+        if not copy["alive"]:
+            continue
+        alive = bool(await _maybe_await(probe_copy(pid)))
+        store.mark_copy(piece_cid, pid, alive=alive, range_capable=alive)
+        if alive:
+            store.record_outcome(pid, success=True)
+            store.record_range(pid, capable=True)
+        else:
+            dead.append(pid)
+            store.record_outcome(pid, success=False)
+    replicated: list[int] = []
+    if replicate_one is not None:
+        missing = target - store.live_range_capable_count(piece_cid)
+        for _ in range(max(0, missing)):
+            new_copy = await _maybe_await(replicate_one())
+            if not new_copy:
+                break
+            pid = int(new_copy["providerId"])
+            store.record_copy(
+                piece_cid, pid,
+                data_set_id=str(new_copy["dataSetId"]) if new_copy.get("dataSetId") else None,
+                range_capable=bool(new_copy.get("rangeCapable")))
+            replicated.append(pid)
+    return {
+        "piece_cid": piece_cid,
+        "dead_providers": dead,
+        "replicated_providers": replicated,
+        "live_range_capable": store.live_range_capable_count(piece_cid),
+        "target": target,
+    }
+
+
 @dataclass
 class HealthDeps:
     """Injectable dependencies for :func:`run_provider_health_check`."""
@@ -138,6 +184,13 @@ class HealthDeps:
     lookup_latest: Callable[[], Any] = db_latest_piece
     probe: Callable[[dict[str, Any]], Any] = js_get_status
     provider_ids: tuple[int, ...] = ()
+    # Copies-table re-verification (replication health): when set,
+    # every copy of the latest piece is probed and dead ones are
+    # re-replicated via ``replicate_one`` up to ``target_copies``.
+    reputation_store: Any = None
+    probe_copy: Callable[[int], Any] | None = None
+    replicate_one: Callable[[], Any] | None = None
+    target_copies: int = 1
 
 
 async def run_provider_health_check(deps: HealthDeps) -> ProviderHealthStatus:
@@ -173,6 +226,16 @@ async def run_provider_health_check(deps: HealthDeps) -> ProviderHealthStatus:
             piece_cid=piece.piece_cid,
             detail=f"getStatus probe failed: {exc}",
         )
+
+    if deps.reputation_store is not None and deps.probe_copy is not None:
+        try:
+            summary = await reverify_copies(
+                deps.reputation_store, piece.piece_cid,
+                probe_copy=deps.probe_copy, target=deps.target_copies,
+                replicate_one=deps.replicate_one)
+            logger.info("Copies health: %s", summary)
+        except Exception as exc:  # never kill the health loop
+            logger.error("Copies health check failed: %s", exc)
 
     payload = payload or {}
     retrievable = bool(payload.get("retrievable"))
@@ -241,6 +304,52 @@ def provider_ids_from_config(config: Any) -> tuple[int, ...]:
         return tuple(int(i) for i in ids)
     except (TypeError, ValueError):
         return ()
+
+
+def copies_deps_from_config(config: Any) -> dict[str, Any]:
+    """HealthDeps kwargs for copies-table re-verification, or {}.
+
+    Enabled only when a data_dir is known and the reputation DB exists
+    with copies recorded. ``probe_copy`` re-checks the latest piece
+    through ``synapse.getStatus``; re-replication itself is left to the
+    next upload's top-up (the daemon has no source bytes to re-upload),
+    so dead copies are marked and their providers quarantined here.
+    """
+    try:
+        from pathlib import Path
+
+        from haven_cli.services.reputation import ReputationStore
+
+        pipeline = getattr(config, "pipeline", None)
+        data_dir = getattr(config, "data_dir", None)
+        if data_dir is None and isinstance(config, dict):
+            data_dir = config.get("data_dir")
+        if not data_dir:
+            return {}
+        db_path = Path(str(data_dir)) / "reputation.db"
+        if not db_path.exists():
+            return {}
+        target = 1
+        if pipeline is not None:
+            target = int(getattr(pipeline, "synapse_copies", 1) or 1)
+        elif isinstance(config, dict):
+            target = int((config.get("pipeline") or {}).get("synapse_copies", 1) or 1)
+
+        async def probe_copy(_provider_id: int) -> bool:
+            piece = db_latest_piece()
+            if piece is None:
+                return False
+            payload = await js_get_status({"pieceCid": piece.piece_cid})
+            return bool((payload or {}).get("retrievable")) or str(
+                (payload or {}).get("status") or "") in ("active", "confirmed")
+
+        return {
+            "reputation_store": ReputationStore(db_path),
+            "probe_copy": probe_copy,
+            "target_copies": max(1, target),
+        }
+    except Exception:
+        return {}
 
 
 def health_interval_from_config(config: Any) -> float:

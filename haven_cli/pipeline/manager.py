@@ -457,12 +457,19 @@ class PipelineBuilder:
             .with_sync()
         )
     
-    def with_upload_phase_steps(self) -> "PipelineBuilder":
+    def with_upload_phase_steps(
+        self, cleanup_enabled: bool = False
+    ) -> "PipelineBuilder":
         """Add upload-phase-only steps (no sync).
-        
+
         Registers: ingest → analyze → encrypt → upload → cleanup
         Sync is handled by BatchSyncProcessor via FlushQueue.
-        
+
+        Args:
+            cleanup_enabled: Forwarded to the cleanup step; callers must
+                pass the configured value explicitly -- the previous
+                no-arg call silently dropped ``cleanup_enabled=True``.
+
         Returns:
             Self for method chaining
         """
@@ -472,7 +479,7 @@ class PipelineBuilder:
             .with_analysis()
             .with_encryption()
             .with_upload()
-            .with_cleanup()
+            .with_cleanup(enabled=cleanup_enabled)
         )
     
     def build(self) -> PipelineManager:
@@ -600,7 +607,18 @@ def create_batched_pipeline(
     builder = PipelineBuilder().with_max_concurrent(max_concurrent)
     if config:
         builder.with_config(config)
-    builder.with_upload_phase_steps()
+    # cleanup_enabled may live on a PipelineConfig object (nested under
+    # "pipeline" or flat in the builder config) or in a plain dict.
+    _cleanup_cfg = config.get("pipeline", config) if config else None
+    if _cleanup_cfg is None:
+        cleanup_enabled = False
+    elif isinstance(_cleanup_cfg, dict):
+        cleanup_enabled = bool(_cleanup_cfg.get("cleanup_enabled", False))
+    else:
+        cleanup_enabled = bool(getattr(_cleanup_cfg, "cleanup_enabled", False))
+    if config and config.get("cleanup_enabled") is not None:
+        cleanup_enabled = bool(config["cleanup_enabled"])
+    builder.with_upload_phase_steps(cleanup_enabled=cleanup_enabled)
     manager = builder.build()
 
     # Build accumulator kwargs lazily so we keep BatchAccumulator's own

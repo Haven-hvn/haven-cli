@@ -600,3 +600,87 @@ class TestUploadStepProgress:
         unregister_mock.assert_called_once()
         
         assert result.success is True
+
+
+class TestHighReplicationTopUp:
+    @pytest.mark.asyncio
+    async def test_top_up_reaches_target_with_explicit_providers(self, tmp_path):
+        step = UploadStep(config={"network_mode": "testnet"})
+        video_file = tmp_path / "test.mp4"
+        video_file.write_bytes(b"test video content")
+        upload_provider_calls = []
+
+        async def fake_js(method, params=None, **kwargs):
+            if method == "synapse.connect":
+                return None
+            if method == "synapse.listProviders":
+                return {"providers": [
+                    {"providerId": "1", "reachable": True},
+                    {"providerId": "2", "reachable": True},
+                    {"providerId": "3", "reachable": False},
+                    {"providerId": "4", "reachable": True},
+                ]}
+            if method == "synapse.upload":
+                upload_provider_calls.append(list(params.get("providerIds") or []))
+                if params.get("onProgress"):
+                    return {**FOC_UPLOAD_RESULT, "copies": [
+                        {"providerId": "1", "dataSetId": "42", "rangeCapable": True}]}
+                pid = params["providerIds"][0]
+                return {**FOC_UPLOAD_RESULT, "copies": [
+                    {"providerId": str(pid), "dataSetId": str(100 + pid),
+                     "rangeCapable": True}]}
+            if method == "synapse.verifyPieceRetrieval":
+                return {"retrievable": True}
+            raise AssertionError(f"unexpected method {method}")
+
+        config = {
+            "data_set_id": 1, "wait_for_deal": False,
+            "synapse_copies": 2, "synapse_min_copies": 1,
+            "synapse_provider_ids": [], "synapse_exclude_provider_ids": [],
+            "reputation_db_path": str(tmp_path / "reputation.db"),
+        }
+
+        async def on_progress(stage, percent, bytes_uploaded=0, total_bytes=0):
+            return None
+
+        with patch.object(step, "_js_call_with_retry", AsyncMock(side_effect=fake_js)):
+            result = await step._upload_to_filecoin(
+                str(video_file), config, None, on_progress)
+
+        assert result["target_copies"] == 2
+        assert result["range_capable_copy_count"] == 2
+        assert result["committed_copies"] == 2
+        assert result["replication_degraded"] is False
+        # Initial call used explicit providers; unreachable 3 never tried.
+        assert upload_provider_calls[0]
+        assert all(3 not in call for call in upload_provider_calls)
+
+    @pytest.mark.asyncio
+    async def test_below_min_copies_fails_upload(self, tmp_path):
+        step = UploadStep(config={"network_mode": "testnet"})
+        video_file = tmp_path / "test.mp4"
+        video_file.write_bytes(b"test video content")
+
+        async def fake_js(method, params=None, **kwargs):
+            if method == "synapse.connect":
+                return None
+            if method == "synapse.listProviders":
+                return {"providers": [{"providerId": "1", "reachable": True}]}
+            if method == "synapse.upload":
+                return {**FOC_UPLOAD_RESULT, "complete": True, "copies": []}
+            raise AssertionError(f"unexpected method {method}")
+
+        config = {
+            "data_set_id": 1, "wait_for_deal": False,
+            "synapse_copies": 3, "synapse_min_copies": 2,
+            "synapse_provider_ids": [], "synapse_exclude_provider_ids": [],
+            "reputation_db_path": str(tmp_path / "reputation.db"),
+        }
+
+        async def on_progress(stage, percent, bytes_uploaded=0, total_bytes=0):
+            return None
+
+        with patch.object(step, "_js_call_with_retry", AsyncMock(side_effect=fake_js)):
+            with pytest.raises(RuntimeError, match="synapse_min_copies"):
+                await step._upload_to_filecoin(
+                    str(video_file), config, None, on_progress)

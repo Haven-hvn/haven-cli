@@ -216,6 +216,13 @@ const methods: MethodRegistry = {
     return await synapseWrapper.getStatus(params as Record<string, unknown>);
   },
 
+  'synapse.listProviders': async (params: unknown) => {
+    if (!synapseWrapper?.isConnected) {
+      throw new Error('Synapse not connected');
+    }
+    return await synapseWrapper.listProviders(params as Record<string, unknown>);
+  },
+
   'synapse.listDataSets': async (params: unknown) => {
     if (!synapseWrapper?.isConnected) {
       throw new Error('Synapse not connected');

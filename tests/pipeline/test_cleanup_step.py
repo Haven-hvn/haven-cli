@@ -405,3 +405,33 @@ class TestCleanupStepEvents:
         assert "files_deleted" in complete_event[1]
         assert "files_missing" in complete_event[1]
         assert "bytes_freed" in complete_event[1]
+
+
+class TestCleanupTerminalLifecycle:
+    @pytest.mark.asyncio
+    async def test_cleanup_deletes_ai_json_byproduct(self, tmp_path):
+        step = CleanupStep()
+        video_file = tmp_path / "test.mp4"
+        video_file.write_bytes(b"v")
+        ai_file = tmp_path / "test.mp4.AI.json"
+        ai_file.write_bytes(b"{}")
+        context = PipelineContext(source_path=video_file, options={"cleanup_enabled": True})
+        context.upload_result = UploadResult(video_path=str(video_file), root_cid="bafytest")
+        context.ai_json_path = str(ai_file)
+        result = await step.process(context)
+        assert result.success is True
+        assert not ai_file.exists()
+        assert result.data["partial"] is False
+
+    @pytest.mark.asyncio
+    async def test_failed_delete_reports_partial(self, tmp_path):
+        step = CleanupStep()
+        video_file = tmp_path / "test.mp4"
+        video_file.write_bytes(b"v")
+        context = PipelineContext(source_path=video_file, options={"cleanup_enabled": True})
+        context.upload_result = UploadResult(video_path=str(video_file), root_cid="bafytest")
+        with patch.object(Path, 'unlink', side_effect=PermissionError("denied")):
+            result = await step.process(context)
+        assert result.success is True
+        assert result.data["partial"] is True
+        assert result.data["files_failed"] == [str(video_file)]

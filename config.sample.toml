@@ -19,6 +19,16 @@ network_mode = "testnet"
 # ============================================================================
 
 [pipeline]
+# Filecoin replication (reputation-driven): target that many distinct,
+# 206-verified providers; upload proceeds at >= synapse_min_copies and
+# fails early below it. Provider lists are manual overrides only.
+synapse_copies = 1
+synapse_min_copies = 1
+synapse_provider_ids = []
+synapse_exclude_provider_ids = []
+# Dedicated temp-CAR dir (default: <data_dir>/car-tmp); swept at daemon startup
+# synapse_car_temp_dir = ""
+
 # VLM Analysis - Core Settings
 vlm_enabled = true
 vlm_model = "zai-org/glm-4.6v-flash"

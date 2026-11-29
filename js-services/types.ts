@@ -61,6 +61,11 @@ export interface SynapseUploadParams {
   filePath: string;
   metadata?: Record<string, string>;
   onProgress?: boolean; // If true, emit progress notifications
+  /** Per-call explicit providers (reputation pick); overrides env pin. */
+  providerIds?: Array<string | number>;
+  /** Per-call target copies; overrides HAVEN_SYNAPSE_COPIES. */
+  copies?: number;
+  excludeProviderIds?: Array<string | number>;
 }
 
 export interface SynapseUploadCopy {
@@ -87,6 +92,9 @@ export interface SynapseUploadResult {
   distinctProviderCount?: number;
   /** Copies verified to serve HTTP 206 ranges (multi-source capable). */
   rangeCapableCopyCount?: number;
+  targetCopies?: number;
+  committedCopies?: number;
+  failedProviders?: string[];
   dataSetId?: string;
   serviceProvider?: string;
   catalogOwner?: string;

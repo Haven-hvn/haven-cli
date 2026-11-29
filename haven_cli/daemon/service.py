@@ -18,6 +18,7 @@ from typing import Any, Dict, Optional
 from haven_cli.config import HavenConfig
 from haven_cli.daemon.provider_health import (
     HealthDeps,
+    copies_deps_from_config,
     health_interval_from_config,
     provider_health_loop,
     provider_ids_from_config,
@@ -135,6 +136,16 @@ class HavenDaemon:
             sweep_stale_upload_jobs(datetime.now(timezone.utc))
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("Could not run B6 startup sweep: %s", e)
+
+        # Any temp CAR predating this process is provably orphaned (a live
+        # upload creates and disposes its own after startup): sweep the
+        # dedicated CAR temp dir so file count stays constant.
+        try:
+            from haven_cli.services.car_temp import sweep_stale_car_temps
+
+            sweep_stale_car_temps()
+        except Exception as e:  # pragma: no cover - defensive
+            logger.warning("Could not sweep stale temp CARs: %s", e)
 
         # Initialize JS bridge with debug mode if configured
         from haven_cli.js_runtime.manager import JSBridgeManager
@@ -281,7 +292,10 @@ class HavenDaemon:
         if interval > 0:
             self._provider_health_task = asyncio.create_task(
                 provider_health_loop(
-                    HealthDeps(provider_ids=provider_ids_from_config(self._config)),
+                    HealthDeps(
+                        provider_ids=provider_ids_from_config(self._config),
+                        **copies_deps_from_config(self._config),
+                    ),
                     interval_seconds=interval,
                     stop_event=self._provider_health_stop,
                 )

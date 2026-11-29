@@ -1,0 +1,162 @@
+"""Top-up replication loop: reach ``target`` distinct 206-verified copies.
+
+The initial multi-copy upload is done by the JS wrapper (explicit
+``providerIds``). This loop tops up from there: pick the next candidates
+by reputation (failed/committed providers excluded) and issue ONE
+batched multi-provider upload per round (``upload_batch``). The SDK's
+``executeUpload`` uploads to a primary and lets secondaries pull
+SP-to-SP, so client cost (CAR builds, bytes streamed, local files) is
+constant in the number of providers topped up per round -- it must
+never fan out into one upload call per provider. Only range-capable
+copies count toward the target; non-206 copies stay for durability but
+earn the provider a strike. Never re-uploads to a provider that already
+committed.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import random
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from haven_cli.services.reputation import ReputationStore
+
+
+class MinCopiesNotMet(RuntimeError):
+    """Committed copies fell below ``synapse_min_copies``; fail early."""
+
+
+def metadata_signature(metadata: dict[str, Any] | None) -> str:
+    """Stable signature keying the per-provider data set mapping."""
+    blob = json.dumps(metadata or {}, sort_keys=True, default=str).encode()
+    return hashlib.sha256(blob).hexdigest()[:16]
+
+
+@dataclass
+class ReplicationResult:
+    target_copies: int
+    copies: list[dict[str, Any]] = field(default_factory=list)
+    failed_providers: list[int] = field(default_factory=list)
+
+    @property
+    def committed_copies(self) -> int:
+        return len({int(c["providerId"]) for c in self.copies
+                    if c.get("providerId") not in (None, "")})
+
+    @property
+    def range_capable_copy_count(self) -> int:
+        providers = {int(c["providerId"]) for c in self.copies
+                     if c.get("rangeCapable") is True
+                     and c.get("providerId") not in (None, "")}
+        return len(providers)
+
+    @property
+    def degraded(self) -> bool:
+        return self.range_capable_copy_count < self.target_copies
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "targetCopies": self.target_copies,
+            "committedCopies": self.committed_copies,
+            "rangeCapableCopyCount": self.range_capable_copy_count,
+            "failedProviders": list(self.failed_providers),
+            "degraded": self.degraded,
+        }
+
+
+# One batched call for a whole round of providers: returns the copies
+# that committed (each a dict with providerId/dataSetId/rangeCapable).
+UploadBatch = Callable[[list[int]], Awaitable[list[dict[str, Any]]]]
+
+
+async def top_up_replication(
+    *,
+    initial_copies: list[dict[str, Any]],
+    target: int,
+    min_copies: int,
+    candidates: list[int],
+    store: ReputationStore,
+    upload_batch: UploadBatch,
+    piece_cid: str = "",
+    rng: random.Random | None = None,
+    exclude: set[int] | frozenset[int] = frozenset(),
+) -> ReplicationResult:
+    """Top up ``initial_copies`` to ``target`` range-capable copies.
+
+    Raises MinCopiesNotMet when committed distinct providers stay below
+    ``min_copies``. Otherwise returns a result flagged ``degraded`` when
+    retries exhaust below target.
+    """
+    result = ReplicationResult(target_copies=target, copies=list(initial_copies))
+    for copy in result.copies:
+        _record_copy(store, piece_cid, copy)
+
+    tried: set[int] = set(result.failed_providers) | set(exclude)
+    committed_ids = {int(c["providerId"]) for c in result.copies
+                     if c.get("providerId") not in (None, "")}
+    tried |= committed_ids
+
+    while result.range_capable_copy_count < target:
+        remaining = target - result.range_capable_copy_count
+        picks = store.pick_providers(
+            candidates, remaining, exclude=tried, rng=rng)
+        if not picks:
+            break
+        tried.update(picks)
+        # Single batched upload for the whole round: the SDK streams to
+        # one primary and secondaries pull SP-to-SP, so this is O(1)
+        # client uploads/CAR builds regardless of len(picks).
+        try:
+            batch = await upload_batch(list(picks))
+        except Exception:
+            batch = []
+        committed: set[int] = set()
+        for copy in batch or []:
+            if not isinstance(copy, dict):
+                continue
+            try:
+                pid = int(copy["providerId"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if pid in committed_ids:
+                continue
+            committed.add(pid)
+            committed_ids.add(pid)
+            result.copies.append(copy)
+            _record_copy(store, piece_cid, copy)
+        for pid in picks:
+            if pid not in committed:
+                result.failed_providers.append(pid)
+                store.record_outcome(pid, success=False)
+
+    if result.committed_copies < min_copies:
+        raise MinCopiesNotMet(
+            f"only {result.committed_copies} committed copies, "
+            f"below synapse_min_copies={min_copies} "
+            f"(failedProviders={result.failed_providers})"
+        )
+    return result
+
+
+def _record_copy(store: ReputationStore, piece_cid: str,
+                 copy: dict[str, Any]) -> None:
+    try:
+        pid = int(copy["providerId"])
+    except (KeyError, TypeError, ValueError):
+        return
+    store.record_outcome(pid, success=True)
+    capable = copy.get("rangeCapable")
+    if capable is not None:
+        store.record_range(pid, capable=bool(capable))
+    if piece_cid:
+        store.record_copy(
+            piece_cid, pid,
+            data_set_id=str(copy["dataSetId"]) if copy.get("dataSetId") else None,
+            range_capable=None if capable is None else bool(capable),
+        )
+        sig = metadata_signature(copy.get("metadata") if isinstance(copy.get("metadata"), dict) else None)
+        if copy.get("dataSetId"):
+            store.set_data_set(pid, sig, str(copy["dataSetId"]))

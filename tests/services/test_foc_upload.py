@@ -69,3 +69,18 @@ def test_multi_source_counts_reported_and_derived():
         {**base, "distinctProviderCount": 2, "rangeCapableCopyCount": 2}
     )
     assert reported.range_capable_copy_count == 2
+
+
+def test_replication_fields_reported():
+    from haven_cli.services.foc_upload import verify_foc_upload_js_result
+
+    result = verify_foc_upload_js_result({
+        "pieceCid": "bafkzcibexample", "complete": True,
+        "copies": [{"providerId": "2", "dataSetId": "1", "rangeCapable": True}],
+        "targetCopies": 15, "committedCopies": 12,
+        "failedProviders": ["4", "5"], "degraded": True,
+    })
+    assert result.target_copies == 15
+    assert result.committed_copies == 12
+    assert result.failed_providers == ("4", "5")
+    assert result.degraded is True
