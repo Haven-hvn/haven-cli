@@ -110,15 +110,23 @@ def verify_foc_upload_js_result(
     range_capable = max(derived_range, _int_or(result.get("rangeCapableCopyCount"), 0)
                          if result.get("rangeCapableCopyCount") is not None else derived_range)
     target = _int_or(result.get("targetCopies"), 0)
+    committed = len({str(c.get("providerId") or i) for i, c in enumerate(copies)})
+    # Fast path: a complete SDK commit is the strongest signal there is
+    # -- on-chain PDP proof for every requested copy. HTTP range probes
+    # are weaker, secondary evidence and must never veto it; they only
+    # rescue an incomplete (degraded) run below.
+    proven_fast = complete and (target == 0 or committed >= target)
     multi_copy = target > 1 or len(copies) > 1 or result.get("rangeCapableCopyCount") is not None
     # Legacy single-copy payloads carry no per-copy range verdict; the
     # committed copy itself is the evidence (live probe follows in caller).
     effective_range = range_capable if multi_copy else max(range_capable, len(copies))
+    # Note: proven_fast bypasses the floor below without inflating
+    # range_capable_copy_count -- that field stays an honest HTTP count.
     # Hard floor is one proven copy (replication.py: a thin seed is
     # accepted degraded rather than failed); min_copies only marks
     # the degraded threshold below.
     floor = 1
-    if effective_range < floor:
+    if not proven_fast and effective_range < floor:
         failed = result.get("failedAttempts") or []
         raise FocUploadError(
             f"{context}: FOC upload not retrievable -- {effective_range} "
@@ -146,9 +154,10 @@ def verify_foc_upload_js_result(
     if not data_set_id:
         raise FocUploadError(f"{context}: upload result missing dataSetId from FOC copies")
 
-    degraded = bool(result.get("degraded", False)) or not complete or (
-        target > 0 and effective_range < target) or (
-        effective_range < max(1, int(min_copies or 1)))
+    degraded = not proven_fast and (
+        bool(result.get("degraded", False)) or not complete or (
+            target > 0 and effective_range < target) or (
+            effective_range < max(1, int(min_copies or 1))))
     return FocUploadVerification(
         piece_cid=piece_cid,
         complete=complete,

@@ -140,3 +140,15 @@ def test_outcome_proven_at_target():
                     {"dataSetId": "2", "providerId": "9", "rangeCapable": True}]},
         min_copies=1)
     assert foc.outcome == "proven" and foc.degraded is False
+
+
+def test_complete_commit_needs_no_range_probes():
+    # Strongest signal: complete on-chain PDP commit. Flaky/absent HTTP
+    # range probes must not veto it.
+    foc = verify_foc_upload_js_result(
+        {"cid": "bafy1", "pieceCid": PIECE, "complete": True, "targetCopies": 2,
+         "rangeCapableCopyCount": 0,
+         "copies": [{"dataSetId": "1", "providerId": "2", "rangeCapable": False},
+                    {"dataSetId": "2", "providerId": "9", "rangeCapable": False}]},
+        min_copies=1)
+    assert foc.outcome == "proven" and foc.degraded is False
