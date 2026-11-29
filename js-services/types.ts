@@ -70,6 +70,8 @@ export interface SynapseUploadCopy {
   role?: string;
   retrievalUrl?: string;
   serviceProvider?: string;
+  /** True when the copy answered `Range: bytes=0-0` with a valid 206. */
+  rangeCapable?: boolean;
 }
 
 export interface SynapseUploadResult {
@@ -81,6 +83,10 @@ export interface SynapseUploadResult {
   complete: boolean;
   copyCount: number;
   copies: SynapseUploadCopy[];
+  /** Number of distinct storage providers holding the piece. */
+  distinctProviderCount?: number;
+  /** Copies verified to serve HTTP 206 ranges (multi-source capable). */
+  rangeCapableCopyCount?: number;
   dataSetId?: string;
   serviceProvider?: string;
   catalogOwner?: string;

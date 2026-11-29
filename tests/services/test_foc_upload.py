@@ -52,3 +52,20 @@ class TestVerifyFocUploadJsResult:
                     "copies": [{"dataSetId": "1"}],
                 }
             )
+
+
+def test_multi_source_counts_reported_and_derived():
+    from haven_cli.services.foc_upload import verify_foc_upload_js_result
+
+    copies = [
+        {"providerId": "2", "dataSetId": "1", "rangeCapable": True},
+        {"providerId": "9", "dataSetId": "2", "rangeCapable": False},
+    ]
+    base = {"pieceCid": "bafkzcibexample", "complete": True, "copies": copies}
+    derived = verify_foc_upload_js_result(base)
+    assert derived.distinct_provider_count == 2
+    assert derived.range_capable_copy_count == 1
+    reported = verify_foc_upload_js_result(
+        {**base, "distinctProviderCount": 2, "rangeCapableCopyCount": 2}
+    )
+    assert reported.range_capable_copy_count == 2

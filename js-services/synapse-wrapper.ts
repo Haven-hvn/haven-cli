@@ -364,14 +364,21 @@ export function buildStorageFundingOptions(
 }
 
 /**
- * Single-copy is the durable default: storage is temporary (Arkiv BTL,
- * repin to keep), so multi-copy redundancy just pays extra fixed dataset
- * lockups. HAVEN_SYNAPSE_COPIES (sourced from config.toml) overrides.
+ * Copies default to 2 distinct providers: consumers retrieve with
+ * foc-cache's multi-provider engine, which stripes Range requests across
+ * every SP holding the piece (measured ~2.6x over a single SP). Each
+ * provider's data set is reused across uploads, so the extra fixed lockup
+ * is paid once per provider, not per video. HAVEN_SYNAPSE_COPIES (sourced
+ * from config.toml) overrides; set 1 for the cheapest single-source shape.
  */
+export const DEFAULT_SYNAPSE_COPIES = 2;
+
 export function synapseCopies(): number {
   const raw = (Deno.env.get('HAVEN_SYNAPSE_COPIES') ?? '').trim();
   const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 1;
+  return raw !== '' && Number.isFinite(parsed) && parsed > 0
+    ? Math.floor(parsed)
+    : DEFAULT_SYNAPSE_COPIES;
 }
 
 /** Pinned provider IDs from HAVEN_SYNAPSE_PROVIDER_IDS; empty = smart-select. */
@@ -421,6 +428,85 @@ export function resolveReuseDataSetId(
   const live = [...eligible]
     .sort((a, b) => (a.dataSetId < b.dataSetId ? -1 : a.dataSetId > b.dataSetId ? 1 : 0));
   return live.length > 0 ? live[0].dataSetId : undefined;
+}
+
+/**
+ * Multi-source reuse: pick one live data set per *distinct* provider so a
+ * multi-copy upload lands on ``copies`` independent SPs while still sharing
+ * each provider's existing fixed lockup. Consumers (foc-cache's adaptive
+ * multi-provider engine) stripe Range requests across every SP holding the
+ * piece, so distinct providers are what buys retrieval bandwidth.
+ *
+ * Order: the recorded epoch set (``preferredDataSetId``) first, then the
+ * oldest live set per remaining provider. Returns ``undefined`` when fewer
+ * than ``copies`` distinct providers qualify (or ``fresh``) so the caller
+ * falls back to SDK provider selection, which creates the missing sets.
+ */
+export function resolveReuseDataSetIds(
+  dataSets: readonly ExistingDataSetInfo[],
+  pinnedProviderIds: readonly bigint[],
+  copies: number,
+  preferredDataSetId?: bigint,
+  fresh: boolean = false
+): bigint[] | undefined {
+  if (fresh || copies < 1) {
+    return undefined;
+  }
+  const eligible = dataSets
+    .filter((ds) => ds.isLive)
+    .filter((ds) => pinnedProviderIds.length === 0 || pinnedProviderIds.includes(ds.providerId))
+    .sort((a, b) => (a.dataSetId < b.dataSetId ? -1 : a.dataSetId > b.dataSetId ? 1 : 0));
+  const preferred = preferredDataSetId != null
+    ? eligible.find((ds) => ds.dataSetId === preferredDataSetId)
+    : undefined;
+  const ordered = preferred ? [preferred, ...eligible.filter((ds) => ds !== preferred)] : eligible;
+  const chosen: bigint[] = [];
+  const seenProviders = new Set<bigint>();
+  for (const ds of ordered) {
+    if (seenProviders.has(ds.providerId)) continue;
+    seenProviders.add(ds.providerId);
+    chosen.push(ds.dataSetId);
+    if (chosen.length === copies) return chosen;
+  }
+  return undefined;
+}
+
+/** Outcome of probing one stored copy for HTTP Range (206) support. */
+export interface RangeProbeResult {
+  retrievalUrl: string;
+  rangeCapable: boolean;
+  status?: number;
+  error?: string;
+}
+
+/**
+ * Verify a committed copy serves byte ranges (``Range: bytes=0-0`` → 206).
+ * foc-cache only stripes across 206-capable ``/piece/{cid}`` origins; a copy
+ * that answers 200 (or not at all) still counts for durability but adds no
+ * multi-source bandwidth. Never throws.
+ */
+export async function probeRangeCapability(
+  retrievalUrl: string,
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs: number = 15_000
+): Promise<RangeProbeResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(retrievalUrl, {
+      method: 'GET',
+      headers: { Range: 'bytes=0-0', 'Accept-Encoding': 'identity' },
+      signal: controller.signal,
+    });
+    await res.body?.cancel().catch(() => {});
+    const contentRange = res.headers.get('content-range') ?? '';
+    const rangeCapable = res.status === 206 && /^bytes 0-0\/\d+$/i.test(contentRange.trim());
+    return { retrievalUrl, rangeCapable, status: res.status };
+  } catch (error) {
+    return { retrievalUrl, rangeCapable: false, error: String(error) };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -928,7 +1014,8 @@ class SynapseWrapperImpl implements SynapseWrapper {
       // share one fixed lockup instead of paying it per video. Fail open:
       // if the lookup errors, fall back to creating a new data set.
       const pinnedProviders = synapseProviderIds();
-      let reuseDataSetId: bigint | undefined;
+      const copyTarget = synapseCopies();
+      let reuseDataSetIds: bigint[] | undefined;
       try {
         const existing = await (synapse.storage as unknown as {
           findDataSets?: () => Promise<Array<Record<string, unknown>>>;
@@ -942,28 +1029,40 @@ class SynapseWrapperImpl implements SynapseWrapper {
         const freshDataSet = uploadMetadata.freshDataSet === '1' ||
           uploadMetadata.freshDataSet === true ||
           uploadMetadata.freshDataSet === 1;
-        reuseDataSetId = resolveReuseDataSetId(
-          existing.map((ds) => ({
-            dataSetId: BigInt(ds.dataSetId as bigint | string),
-            providerId: BigInt(ds.providerId as bigint | string),
-            isLive: ds.isLive === true,
-          })),
-          pinnedProviders,
-          preferredDataSetId,
-          freshDataSet
-        );
+        const infos = existing.map((ds) => ({
+          dataSetId: BigInt(ds.dataSetId as bigint | string),
+          providerId: BigInt(ds.providerId as bigint | string),
+          isLive: ds.isLive === true,
+        }));
+        if (copyTarget <= 1) {
+          const single = resolveReuseDataSetId(infos, pinnedProviders, preferredDataSetId, freshDataSet);
+          reuseDataSetIds = single != null ? [single] : undefined;
+        } else {
+          reuseDataSetIds = resolveReuseDataSetIds(
+            infos,
+            pinnedProviders,
+            copyTarget,
+            preferredDataSetId,
+            freshDataSet
+          );
+        }
       } catch (error) {
         console.error('[synapse-wrapper] data set reuse lookup failed, creating new:', String(error));
       }
       console.error(
-        `[synapse-wrapper] data set reuse: ${reuseDataSetId != null ? String(reuseDataSetId) : 'new data set'}`
+        `[synapse-wrapper] copies=${copyTarget}, data set reuse: ` +
+          (reuseDataSetIds != null ? reuseDataSetIds.map(String).join(',') : 'SDK provider selection')
       );
+      // Fund lockups for every data set the SDK may need to create. Without
+      // full reuse the SDK reuses matching sets where it can; budgeting for
+      // all copies is a safe upper bound (excess stays in Filecoin Pay).
+      const newDataSetCount = reuseDataSetIds != null ? 0 : copyTarget;
 
       // Top up Filecoin Pay runway before readiness check (auto-deposit USDFC)
       console.error('[synapse-wrapper] Ensuring storage runway...');
       await this._withTimeout(
         'ensureStorageRunway',
-        ensureStorageRunway(synapse, carFileSize, filecoinWithCdnEnabled(), this._logger, reuseDataSetId != null ? 0 : 1),
+        ensureStorageRunway(synapse, carFileSize, filecoinWithCdnEnabled(), this._logger, newDataSetCount),
         600000
       );
       console.error('[synapse-wrapper] Storage runway ensured.');
@@ -1016,7 +1115,8 @@ class SynapseWrapperImpl implements SynapseWrapper {
           onProgress,
           3,
           18000000,
-          reuseDataSetId
+          reuseDataSetIds,
+          copyTarget
         );
       } finally {
         // Clean up temp CAR file if one was created (no-op for streaming single-block)
@@ -1048,12 +1148,34 @@ class SynapseWrapperImpl implements SynapseWrapper {
       );
       const catalogOwner = synapse.client.account.address;
 
+      // Multi-source readiness: probe every committed copy for Range/206 so
+      // operators see how many SPs consumers can actually stripe across.
+      const rangeProbes = await Promise.all(
+        copies.map((copy) => {
+          const url = (copy as unknown as Record<string, unknown>).retrievalUrl;
+          return url != null ? probeRangeCapability(String(url)) : Promise.resolve(undefined);
+        })
+      );
+      const rangeCapableCopyCount = rangeProbes.filter((p) => p?.rangeCapable === true).length;
+      const distinctProviderCount = new Set(
+        copies.map((copy) => String((copy as unknown as Record<string, unknown>).providerId ?? ''))
+      ).size;
+      if (rangeCapableCopyCount < Math.min(2, copyTarget)) {
+        console.error(
+          `[synapse-wrapper] WARNING: only ${rangeCapableCopyCount}/${copies.length} copies serve ` +
+            'HTTP 206 ranges; consumer multi-provider retrieval will be limited.',
+          JSON.stringify(rangeProbes)
+        );
+      }
+
       console.error(
         '[synapse-wrapper] FOC upload committed:',
         JSON.stringify({
           pieceCid,
           complete: uploadResult.complete,
           copyCount: copies.length,
+          distinctProviderCount,
+          rangeCapableCopyCount,
           dataSetId,
           serviceProvider,
           catalogOwner,
@@ -1068,7 +1190,9 @@ class SynapseWrapperImpl implements SynapseWrapper {
         dealId: pieceCid,
         complete: uploadResult.complete,
         copyCount: copies.length,
-        copies: copies.map((copy) => {
+        distinctProviderCount,
+        rangeCapableCopyCount,
+        copies: copies.map((copy, index) => {
           const row = copy as unknown as Record<string, unknown>;
           return {
             providerId: row.providerId != null ? String(row.providerId) : undefined,
@@ -1078,6 +1202,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
             retrievalUrl: row.retrievalUrl != null ? String(row.retrievalUrl) : undefined,
             serviceProvider:
               row.serviceProvider != null ? String(row.serviceProvider) : undefined,
+            rangeCapable: rangeProbes[index]?.rangeCapable,
           };
         }),
         dataSetId,
@@ -1148,7 +1273,8 @@ class SynapseWrapperImpl implements SynapseWrapper {
     onProgress?: ProgressCallback,
     maxRetries: number = 3,
     timeoutMs: number = 18000000, // 30 minutes per attempt
-    reuseDataSetId?: bigint
+    reuseDataSetIds?: bigint[],
+    copyTarget: number = synapseCopies()
   ): Promise<UploadExecutionResult> {
     let lastError: Error | null = null;
     
@@ -1191,10 +1317,10 @@ class SynapseWrapperImpl implements SynapseWrapper {
         const uploadPromise = executeUpload(synapse, stream, rootCid, {
           logger: this._logger,
           contextId: filePath.split('/').pop() || 'upload',
-          ...(reuseDataSetId != null
-            ? { dataSetIds: [reuseDataSetId] }
+          ...(reuseDataSetIds != null && reuseDataSetIds.length > 0
+            ? { dataSetIds: reuseDataSetIds }
             : {
-                copies: synapseCopies(),
+                copies: copyTarget,
                 ...(pinnedProviders.length > 0 ? { providerIds: pinnedProviders } : {}),
               }),
           onProgress: (event: { type: string; data?: Record<string, unknown> }) => {

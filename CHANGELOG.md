@@ -6,7 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed
+- **Multi-source uploads for foc-cache retrieval**: `synapse_copies` now
+  defaults to **2** so every piece lands on two *distinct* PDP providers,
+  letting the Android `foc-cache` multi-provider engine stripe HTTP Range
+  reads across both (~2.6x vs one SP in the Calibration benchmark). Multi-copy
+  uploads reuse one live data set per distinct provider
+  (`resolveReuseDataSetIds`, epoch set first) so each provider's fixed lockup
+  is paid once; otherwise SDK selection creates the missing sets and funding
+  budgets their lockups. Set `synapse_copies = 1` for the old single-source shape.
+
 ### Added
+- Post-commit Range probe (`probeRangeCapability`, `Range: bytes=0-0` → 206)
+  on every copy; upload results now report `rangeCapable` per copy plus
+  `distinctProviderCount` / `rangeCapableCopyCount` (also on
+  `FocUploadVerification`), with a warning when fewer than two copies can
+  serve multi-source retrieval.
 - **Prowlarr plugin** (`ProwlarrPlugin`, `docs/prowlarr.md`): scheduled saved
   searches across any Prowlarr indexers (typed parameters, id/name/tag
   selection, filters, sorting, dedupe, paging). Releases are acquired by

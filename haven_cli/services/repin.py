@@ -3,7 +3,7 @@
 Haven CLI is the initial seed only; retention is *repinning* by others
 (re)pinners.  ``repin`` takes an Arkiv entity ID or a Filecoin piece
 CID, fetches the (ciphertext) content, uploads it to the caller's own
-dataset (``copies=1``, dataset reuse as in the B1 fix), and publishes
+dataset(s) (``synapse_copies`` distinct providers, dataset reuse as in the B1 fix), and publishes
 an Arkiv entity pointing at the new copy with the original
 ``gate_epoch`` preserved verbatim.
 

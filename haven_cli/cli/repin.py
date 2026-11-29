@@ -54,7 +54,7 @@ def repin_command(
     from haven_cli.services.repin import repin as _repin
 
     # Loading config sets the HAVEN_SYNAPSE_* env the JS wrapper reads
-    # (copies=1 + provider pins), so the repin upload matches seeding.
+    # (synapse_copies + provider pins), so the repin upload matches seeding.
     load_config(config_file)
 
     async def _run() -> None:

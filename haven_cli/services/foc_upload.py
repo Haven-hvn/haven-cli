@@ -26,6 +26,10 @@ class FocUploadVerification:
     service_provider: str
     catalog_owner: str
     copies: tuple[Mapping[str, Any], ...]
+    # Multi-source readiness reported by the JS wrapper (consumers stripe
+    # HTTP Range reads across every distinct, 206-capable provider).
+    distinct_provider_count: int = 0
+    range_capable_copy_count: int = 0
 
 
 def _copy_count(copies: Sequence[object] | None) -> int:
@@ -104,4 +108,19 @@ def verify_foc_upload_js_result(
         service_provider=service_provider,
         catalog_owner=catalog_owner,
         copies=copies,
+        distinct_provider_count=_int_or(
+            result.get("distinctProviderCount"),
+            len({str(c.get("providerId") or "") for c in copies}),
+        ),
+        range_capable_copy_count=_int_or(
+            result.get("rangeCapableCopyCount"),
+            sum(1 for c in copies if c.get("rangeCapable") is True),
+        ),
     )
+
+
+def _int_or(value: Any, default: int) -> int:
+    try:
+        return int(value) if value is not None else default
+    except (TypeError, ValueError):
+        return default

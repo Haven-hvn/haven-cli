@@ -10,7 +10,9 @@ import {
   filecoinWithCdnEnabled,
   formatBytes,
   isValidCid,
+  probeRangeCapability,
   resolveReuseDataSetId,
+  resolveReuseDataSetIds,
   synapseCopies,
   synapseProviderIds,
 } from './synapse-wrapper.ts';
@@ -117,16 +119,18 @@ Deno.test('upload tops up Filecoin Pay runway before readiness check', () => {
   assertEquals(buildStorageFundingOptions(18505657, true, 0).newDataSetCount, 0);
 });
 
-Deno.test('synapseCopies defaults to 1, env overrides', () => {
+Deno.test('synapseCopies defaults to 2 distinct providers, env overrides', () => {
   const prevCopies = Deno.env.get('HAVEN_SYNAPSE_COPIES');
   const prevProviders = Deno.env.get('HAVEN_SYNAPSE_PROVIDER_IDS');
   try {
     Deno.env.delete('HAVEN_SYNAPSE_COPIES');
-    assertEquals(synapseCopies(), 1);
-    Deno.env.set('HAVEN_SYNAPSE_COPIES', '2');
     assertEquals(synapseCopies(), 2);
-    Deno.env.set('HAVEN_SYNAPSE_COPIES', 'garbage');
+    Deno.env.set('HAVEN_SYNAPSE_COPIES', '1');
     assertEquals(synapseCopies(), 1);
+    Deno.env.set('HAVEN_SYNAPSE_COPIES', '3');
+    assertEquals(synapseCopies(), 3);
+    Deno.env.set('HAVEN_SYNAPSE_COPIES', 'garbage');
+    assertEquals(synapseCopies(), 2);
     Deno.env.delete('HAVEN_SYNAPSE_PROVIDER_IDS');
     assertEquals(synapseProviderIds(), []);
     Deno.env.set('HAVEN_SYNAPSE_PROVIDER_IDS', '9, 4');
@@ -162,4 +166,46 @@ Deno.test('resolveReuseDataSetId prefers the recorded epoch set (item 12)', () =
   assertEquals(resolveReuseDataSetId(sets, [9n], 52300n), 52242n);
   // Fresh (first upload of a new epoch) always creates a new set.
   assertEquals(resolveReuseDataSetId(sets, [9n], 52244n, true), undefined);
+});
+
+Deno.test('resolveReuseDataSetIds picks one live set per distinct provider', () => {
+  const sets = [
+    { dataSetId: 52245n, providerId: 2n, isLive: true },
+    { dataSetId: 52243n, providerId: 2n, isLive: true },
+    { dataSetId: 52242n, providerId: 9n, isLive: true },
+    { dataSetId: 52244n, providerId: 9n, isLive: true },
+    { dataSetId: 52241n, providerId: 4n, isLive: false },
+  ];
+  // Oldest live set per provider, never two sets on the same SP.
+  assertEquals(resolveReuseDataSetIds(sets, [], 2), [52242n, 52243n]);
+  // Preferred epoch set leads; the other provider fills the second slot.
+  assertEquals(resolveReuseDataSetIds(sets, [], 2, 52244n), [52244n, 52243n]);
+  // Not enough distinct live providers -> SDK selection creates the rest.
+  assertEquals(resolveReuseDataSetIds(sets, [], 3), undefined);
+  // Pins restrict eligible providers.
+  assertEquals(resolveReuseDataSetIds(sets, [9n], 2), undefined);
+  assertEquals(resolveReuseDataSetIds(sets, [9n], 1), [52242n]);
+  // Fresh epoch always goes through SDK selection.
+  assertEquals(resolveReuseDataSetIds(sets, [], 2, undefined, true), undefined);
+});
+
+function fakeFetch(status: number, headers: Record<string, string>): typeof fetch {
+  return (() => Promise.resolve(new Response(status === 206 ? 'x' : 'xxxx', { status, headers }))) as typeof fetch;
+}
+
+Deno.test('probeRangeCapability accepts only a valid 206 for bytes 0-0', async () => {
+  const url = 'https://sp.example/piece/bafkzcib';
+  assertEquals(
+    (await probeRangeCapability(url, fakeFetch(206, { 'content-range': 'bytes 0-0/1024' }))).rangeCapable,
+    true
+  );
+  assertEquals((await probeRangeCapability(url, fakeFetch(200, {}))).rangeCapable, false);
+  assertEquals(
+    (await probeRangeCapability(url, fakeFetch(206, { 'content-range': 'bytes 0-99/1024' }))).rangeCapable,
+    false
+  );
+  const failing = (() => Promise.reject(new Error('offline'))) as typeof fetch;
+  const res = await probeRangeCapability(url, failing);
+  assertEquals(res.rangeCapable, false);
+  assertEquals(typeof res.error, 'string');
 });

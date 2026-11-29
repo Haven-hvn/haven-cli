@@ -190,12 +190,13 @@ class PipelineConfig:
     upload_enabled: bool = True
     # Filecoin Onchain Cloud CDN (Filecoin Beam). Legacy withCDN=false uploads are not supported.
     filecoin_with_cdn: bool = True
-    # Synapse upload shape. Storage is temporary (Arkiv BTL ~4 weeks, repin
-    # to keep), so the durable default is a single copy: multi-copy pays a
-    # second fixed dataset lockup per provider for redundancy that repin
-    # already provides. Empty provider list = SDK smart-select; pin only
-    # to a known-good provider when the operator chooses to.
-    synapse_copies: int = 1
+    # Synapse upload shape. Default 2 copies on *distinct* providers:
+    # consumers (foc-cache multi-provider engine) stripe HTTP Range reads
+    # across every SP holding the piece (~2.6x over one SP on Calibration).
+    # Each provider's data set is reused across uploads, so the second
+    # fixed lockup is paid once per provider, not per video. Set 1 for the
+    # cheapest single-source shape. Empty provider list = SDK smart-select.
+    synapse_copies: int = 2
     synapse_provider_ids: List[int] = field(default_factory=list)
     # Background provider/dataset health (partial plan item 9, second
     # half): the daemon probes the newest seeded piece through

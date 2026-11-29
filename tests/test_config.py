@@ -641,20 +641,20 @@ class TestEncryptionVersionDefault:
 
 
 class TestSynapseUploadShape:
-    """Single-copy default + provider pin live in config, not haven.env."""
+    """Multi-source copy default + provider pin live in config, not haven.env."""
 
-    def test_defaults_single_copy_no_pin(self):
+    def test_defaults_two_copies_no_pin(self):
         config = HavenConfig()
-        assert config.pipeline.synapse_copies == 1
+        assert config.pipeline.synapse_copies == 2
         assert config.pipeline.synapse_provider_ids == []
 
     def test_env_overrides_and_exports(self, monkeypatch, tmp_path):
-        monkeypatch.setenv("HAVEN_SYNAPSE_COPIES", "2")
+        monkeypatch.setenv("HAVEN_SYNAPSE_COPIES", "3")
         monkeypatch.setenv("HAVEN_SYNAPSE_PROVIDER_IDS", "9, 4")
         config = load_config(config_path=tmp_path / "config.toml")
-        assert config.pipeline.synapse_copies == 2
+        assert config.pipeline.synapse_copies == 3
         assert config.pipeline.synapse_provider_ids == [9, 4]
-        assert os.environ["HAVEN_SYNAPSE_COPIES"] == "2"
+        assert os.environ["HAVEN_SYNAPSE_COPIES"] == "3"
         assert os.environ["HAVEN_SYNAPSE_PROVIDER_IDS"] == "9,4"
 
     def test_load_config_exports_defaults(self, monkeypatch, tmp_path):
@@ -662,5 +662,5 @@ class TestSynapseUploadShape:
         monkeypatch.delenv("HAVEN_SYNAPSE_PROVIDER_IDS", raising=False)
         # Isolated path: never read the operator's live config.toml.
         load_config(config_path=tmp_path / "config.toml")
-        assert os.environ["HAVEN_SYNAPSE_COPIES"] == "1"
+        assert os.environ["HAVEN_SYNAPSE_COPIES"] == "2"
         assert os.environ["HAVEN_SYNAPSE_PROVIDER_IDS"] == ""
