@@ -914,7 +914,7 @@ class UploadStep(ConditionalStep):
         attempted that did not produce a committed copy (typically the ones
         answering 401/404 during IPNI indexing confirmation). Recording each
         as ``success=False`` bumps its failure count and quarantines repeat
-        offenders (24h -> 7d -> 30d), so the reputation-weighted picker stops
+        offenders (7d -> 30d -> 90d), so the reputation-weighted picker stops
         re-picking dead SPs. Without this the initial round's failures are
         dropped and every run re-rolls the same dead providers forever.
 
