@@ -715,3 +715,113 @@ class TestHighReplicationTopUp:
             with pytest.raises(RuntimeError, match="synapse_min_copies"):
                 await step._upload_to_filecoin(
                     str(video_file), config, None, on_progress)
+
+    @pytest.mark.asyncio
+    async def test_initial_failed_providers_recorded_and_quarantined(self, tmp_path):
+        """Providers that did not commit in the initial round are recorded.
+
+        Regression: the initial upload's ``failedProviders`` used to be
+        dropped, so a run that landed on 401/404 SPs never taught reputation
+        anything and every subsequent run re-picked the same dead providers.
+        """
+        from haven_cli.services.reputation import ReputationStore
+
+        step = UploadStep(config={"network_mode": "testnet"})
+        video_file = tmp_path / "test.mp4"
+        video_file.write_bytes(b"test video content")
+        db = tmp_path / "reputation.db"
+
+        async def fake_js(method, params=None, **kwargs):
+            if method == "synapse.connect":
+                return None
+            if method == "synapse.listProviders":
+                return {"providers": [
+                    {"providerId": "1", "reachable": True},
+                    {"providerId": "2", "reachable": True},
+                    {"providerId": "3", "reachable": True},
+                    {"providerId": "4", "reachable": True},
+                ]}
+            if method == "synapse.upload":
+                if params.get("onProgress"):
+                    # Initial round: only provider 1 committed; 2 and 3 did not.
+                    return {**FOC_UPLOAD_RESULT, "copies": [
+                        {"providerId": "1", "dataSetId": "42", "rangeCapable": True}],
+                        "failedProviders": ["2", "3"]}
+                pid = params["providerIds"][0]
+                return {**FOC_UPLOAD_RESULT, "copies": [
+                    {"providerId": str(pid), "dataSetId": str(100 + pid),
+                     "rangeCapable": True}]}
+            if method == "synapse.verifyPieceRetrieval":
+                return {"retrievable": True}
+            raise AssertionError(f"unexpected method {method}")
+
+        config = {
+            "data_set_id": 1, "wait_for_deal": False,
+            "synapse_copies": 3, "synapse_min_copies": 1,
+            "synapse_provider_ids": [], "synapse_exclude_provider_ids": [],
+            "reputation_db_path": str(db),
+        }
+
+        async def on_progress(stage, percent, bytes_uploaded=0, total_bytes=0):
+            return None
+
+        with patch.object(step, "_js_call_with_retry", AsyncMock(side_effect=fake_js)):
+            await step._upload_to_filecoin(str(video_file), config, None, on_progress)
+
+        store = ReputationStore(db)
+        try:
+            assert store.is_quarantined(2)
+            assert store.is_quarantined(3)
+            # Provider 1 committed -> success, not quarantined.
+            assert not store.is_quarantined(1)
+        finally:
+            store.close()
+
+    @pytest.mark.asyncio
+    async def test_upload_failure_records_tried_providers(self, tmp_path):
+        """A failed initial upload still records the providers it tried.
+
+        When the whole batch fails (e.g. zero copies / IPNI never confirms),
+        there is no ``result`` to read ``failedProviders`` from, so the picked
+        providers are recorded as failures. Otherwise a permanently failing
+        run would loop forever with an empty reputation table.
+        """
+        from haven_cli.services.reputation import ReputationStore
+
+        step = UploadStep(config={"network_mode": "testnet"})
+        video_file = tmp_path / "test.mp4"
+        video_file.write_bytes(b"test video content")
+        db = tmp_path / "reputation.db"
+
+        async def fake_js(method, params=None, **kwargs):
+            if method == "synapse.connect":
+                return None
+            if method == "synapse.listProviders":
+                return {"providers": [
+                    {"providerId": "2", "reachable": True},
+                    {"providerId": "3", "reachable": True},
+                ]}
+            if method == "synapse.upload":
+                raise RuntimeError("Upload failed: zero copies")
+            raise AssertionError(f"unexpected method {method}")
+
+        config = {
+            "data_set_id": 1, "wait_for_deal": False,
+            "synapse_copies": 15, "synapse_min_copies": 5,
+            "synapse_provider_ids": [], "synapse_exclude_provider_ids": [],
+            "reputation_db_path": str(db),
+        }
+
+        async def on_progress(stage, percent, bytes_uploaded=0, total_bytes=0):
+            return None
+
+        with patch.object(step, "_js_call_with_retry", AsyncMock(side_effect=fake_js)):
+            with pytest.raises(RuntimeError, match="Upload to Filecoin failed"):
+                await step._upload_to_filecoin(str(video_file), config, None, on_progress)
+
+        store = ReputationStore(db)
+        try:
+            assert store.is_quarantined(2)
+            assert store.is_quarantined(3)
+        finally:
+            store.close()

@@ -906,6 +906,32 @@ class UploadStep(ConditionalStep):
                 continue
         return ids
 
+    @staticmethod
+    def _record_failed_providers(store, provider_ids) -> None:
+        """Record providers that were tried but did not commit as failures.
+
+        ``synapse.upload`` reports, in ``failedProviders``, the providers it
+        attempted that did not produce a committed copy (typically the ones
+        answering 401/404 during IPNI indexing confirmation). Recording each
+        as ``success=False`` bumps its failure count and quarantines repeat
+        offenders (1h -> 24h -> 7d), so the reputation-weighted picker stops
+        re-picking dead SPs. Without this the initial round's failures are
+        dropped and every run re-rolls the same dead providers forever.
+
+        Best-effort: reputation bookkeeping must never fail the upload.
+        """
+        for raw in provider_ids or []:
+            try:
+                pid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            try:
+                store.record_outcome(pid, success=False)
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.warning(
+                    "Could not record failure for provider %s: %s", pid, exc
+                )
+
     async def _top_up_to_target(self, *, result, file_to_upload, upload_metadata,
                                 target_copies, min_copies, candidates,
                                 exclude_ids, store):
@@ -914,6 +940,12 @@ class UploadStep(ConditionalStep):
 
         piece_cid = str(result.get("pieceCid") or result.get("dealId") or "")
         initial = [dict(c) for c in (result.get("copies") or []) if isinstance(c, dict)]
+
+        # Learn from the initial round before topping up: providers that did
+        # not commit are recorded as failures (and quarantined), so the
+        # top-up picker skips them and the pool converges instead of
+        # re-picking the same dead SPs every run.
+        self._record_failed_providers(store, result.get("failedProviders"))
 
         async def upload_batch(pids: List[int]):
             # One multi-provider call for the whole round: the wrapper's
@@ -1070,6 +1102,12 @@ class UploadStep(ConditionalStep):
             )
         except Exception as e:
             logger.error(f"Filecoin upload failed: {e}")
+            # The initial batch produced no committed copy. Record the
+            # providers we tried as failures so a failed run still teaches
+            # reputation (unless this is a wallet/balance problem, which is
+            # not the providers' fault).
+            if store is not None and not self._is_insufficient_balance_error(e):
+                self._record_failed_providers(store, initial_provider_ids)
             raise RuntimeError(f"Upload to Filecoin failed: {e}") from e
 
         if target_copies > 1 and store is not None:
