@@ -24,10 +24,6 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from haven_cli.config import get_config
 from haven_cli.crypto.gate_metadata import merge_encrypt_result_gate
-from haven_cli.crypto.haven_aol_local import (
-    GateParams,
-    encrypt_bytes,
-)
 from haven_cli.database.connection import get_db_session
 from haven_cli.database.repositories import VideoRepository
 from haven_cli.js_runtime.bridge import JSRuntimeBridge
@@ -1464,15 +1460,16 @@ class UploadStep(ConditionalStep):
             chain = normalize_haven_aol_chain(str(configured_chain))
 
         try:
-            encrypted = encrypt_bytes(
-                plaintext=cid.encode("utf-8"),
-                private_key="",
-                gate=GateParams(
-                    chain=chain,
-                    token_address=token_address,
-                    threshold=threshold,
-                    cid=cid,
-                ),
+            from haven_cli.crypto.fee import encrypt_bytes_fee
+
+            raw_epoch = content_gate.get("epoch", 0)
+            encrypted = encrypt_bytes_fee(
+                cid.encode("utf-8"),
+                chain=chain,
+                token_address=token_address,
+                threshold=threshold,
+                cid=cid,
+                epoch=int(str(raw_epoch)),
             )
             logger.info(f"CID encrypted successfully")
             cid_gate = merge_encrypt_result_gate(encrypted["gate"], encrypted["encrypted_key_b64"])

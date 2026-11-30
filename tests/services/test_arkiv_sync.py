@@ -29,7 +29,7 @@ from haven_cli.pipeline.context import (
     UploadResult,
     VideoMetadata,
 )
-from haven_cli.crypto.gate_metadata import build_gate_metadata
+from haven_cli.crypto.gate_metadata import build_gate_metadata_v3
 from haven_cli.services.arkiv_sync import (
     ArkivSyncClient,
     ArkivSyncConfig,
@@ -42,22 +42,24 @@ from haven_cli.services.arkiv_sync import (
 
 
 def _content_encryption_metadata(**overrides: str) -> EncryptionMetadata:
-    gate = build_gate_metadata(
+    gate = build_gate_metadata_v3(
         cid=overrides.get("cid", "sha256:content"),
         chain=overrides.get("chain", "EthMainnet"),
         token_address=overrides.get("token_address", "0x" + "11" * 20),
         threshold=1,
+        epoch=0,
         encrypted_aes_key_b64=overrides.get("encrypted_aes_key", "base64encryptedkey"),
     )
     return EncryptionMetadata(gate=gate, iv=overrides.get("iv", "base64iv"))
 
 
 def _cid_encryption_metadata(**overrides: str) -> CidEncryptionMetadata:
-    gate = build_gate_metadata(
+    gate = build_gate_metadata_v3(
         cid=overrides.get("cid", "bafyencrypted"),
         chain=overrides.get("chain", "EthMainnet"),
         token_address=overrides.get("token_address", "0x" + "22" * 20),
         threshold=1,
+        epoch=0,
         encrypted_aes_key_b64=overrides.get("encrypted_aes_key", "cidencryptedkey"),
     )
     return CidEncryptionMetadata(gate=gate)
@@ -212,11 +214,12 @@ class TestBuildPayloadGoldStandard:
             source_path=Path("/tmp/test.mp4"),
             encryption_metadata=EncryptionMetadata(
                 ciphertext="encrypted_data_should_not_be_here",
-                gate=build_gate_metadata(
+                gate=build_gate_metadata_v3(
                     cid="sha256:hash123",
                     chain="EthMainnet",
                     token_address="0x" + "33" * 20,
                     threshold=1,
+                    epoch=0,
                     encrypted_aes_key_b64="base64key",
                 ),
             ),
@@ -248,7 +251,7 @@ class TestBuildPayloadGoldStandard:
         assert "gate" in payload
         encryption_meta = json.loads(payload["gate"])
 
-        assert encryption_meta["version"] == 1
+        assert encryption_meta["version"] == 3
         assert encryption_meta["encryptedAesKey"] == "base64encryptedkey"
         assert encryption_meta["chain"] == "EthMainnet"
         assert encryption_meta["tokenAddress"] == "0x" + "11" * 20
@@ -376,11 +379,11 @@ class TestBuildPayloadGoldStandard:
         assert "cid_gate" in payload
 
         encryption_meta = json.loads(payload["gate"])
-        assert encryption_meta["version"] == 1
+        assert encryption_meta["version"] == 3
         assert encryption_meta["encryptedAesKey"] == "base64encryptedkey"
 
         cid_meta = json.loads(payload["cid_gate"])
-        assert cid_meta["version"] == 1
+        assert cid_meta["version"] == 3
         assert cid_meta["encryptedAesKey"] == "cidencryptedkey"
 
         # For encrypted videos, fcid should NOT be in payload (privacy)
@@ -564,7 +567,7 @@ class TestBuildPayload:
         assert "gate" in payload
 
         encryption_metadata = json.loads(payload["gate"])
-        assert encryption_metadata["version"] == 1
+        assert encryption_metadata["version"] == 3
         assert encryption_metadata["encryptedAesKey"] == "base64encryptedkey"
         assert encryption_metadata["chain"] == "EthMainnet"
 
@@ -617,7 +620,7 @@ class TestBuildPayload:
         assert "cid_encryption_metadata" not in payload
 
         cid_metadata = json.loads(payload["cid_gate"])
-        assert cid_metadata["version"] == 1
+        assert cid_metadata["version"] == 3
         assert cid_metadata["encryptedAesKey"] == "cidlayerkey"
         assert cid_metadata["chain"] == "EthMainnet"
 
@@ -782,7 +785,7 @@ class TestBuildAttributesGoldStandard:
         # Encrypted
         context = self.create_test_context(encrypted=True)
         attributes = _build_attributes(context)
-        assert attributes["gate_type"] == 1
+        assert attributes["gate_type"] == 3
         assert isinstance(attributes["gate_type"], int)
         assert attributes["gate_type"] is not True  # Should not be boolean
 
@@ -832,12 +835,12 @@ class TestBuildAttributesGoldStandard:
         context = self.create_test_context(encrypted=True)
         attributes = _build_attributes(context)
 
-        assert attributes["gate_type"] == 1
+        assert attributes["gate_type"] == 3
         assert attributes["gate_token"] == "0x" + "11" * 20
         # EthMainnet variant maps to EIP-155 id 1.
         assert attributes["gate_chain"] == 1
         assert attributes["gate_threshold"] == 1
-        assert "gate_epoch" not in attributes  # v1 has no epoch
+        assert attributes["gate_epoch"] == 0
     
     def test_title_handling(self):
         """Ensure title is properly set or defaulted."""
@@ -951,7 +954,7 @@ class TestBuildAttributes:
 
         attrs = _build_attributes(context)
 
-        assert attrs["gate_type"] == 1
+        assert attrs["gate_type"] == 3
         assert attrs["gate_token"] == "0x" + "11" * 20
         assert attrs["gate_chain"] == 1
         assert attrs["gate_threshold"] == 1

@@ -18,9 +18,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from haven_cli.crypto.gate_metadata import merge_encrypt_result_gate
 from haven_cli.crypto.haven_aol_local import (
-    GateParams,
     derivation_threshold_from_access_condition,
-    encrypt_file_streaming,
 )
 from haven_cli.pipeline.context import EncryptionMetadata, PipelineContext
 from haven_cli.pipeline.events import EventType
@@ -707,133 +705,80 @@ class EncryptStep(ConditionalStep):
             cid_value = f"sha256:{original_hash}"
         gate_condition["cid"] = cid_value
 
+        from haven_cli.crypto.fee import DEFAULT_CHUNK_SIZE, encrypt_file_fee
+        from haven_cli.crypto.epoch_key_cache import (
+            EpochAesKey,
+            EpochAesKeyCache,
+            epoch_aes_key_cache,
+        )
+        from haven_aol.v3 import current_epoch
+
         chunk_size_raw = context.options.get("encrypt_chunk_size") or self._config.get(
             "encrypt_chunk_size",
-            1024 * 1024,
+            DEFAULT_CHUNK_SIZE,
         )
         chunk_size = int(chunk_size_raw)
-        if chunk_size <= 0:
-            raise ValueError("encrypt_chunk_size must be > 0")
 
         encrypted_path = f"{video_path}.encrypted"
-        encryption_version = int(context.options.get("encryption_version", 3))
 
-        if encryption_version == 3:
-            try:
-                from haven_cli.crypto.haven_aol_v3 import encrypt_file_streaming_v3
-                from haven_cli.crypto.epoch_key_cache import (
-                    EpochAesKey,
-                    EpochAesKeyCache,
-                    epoch_aes_key_cache,
-                )
-                # Import the SDK helper for wall-clock epoch here so the
-                # cache lookup uses the same value the encryptor would.
-                from haven_aol.v3 import current_epoch
-            except ImportError as exc:
-                raise ImportError(
-                    "haven_aol_v3 module not available; "
-                    "ensure the haven-aol package is installed"
-                ) from exc
+        # The epoch key is the FEE KEK: one IBE wrap per
+        # (chain, token, threshold, epoch) bucket seals every file in the
+        # bucket, while each file still gets a fresh CEK inside its FEE
+        # envelope (FRC-0120 forbids CEK reuse). Threshold-zero collapse:
+        # the effective epoch is forced to 0, matching the canister rule.
+        effective_epoch = 0 if threshold == 0 else current_epoch()
+        cache_key = EpochAesKeyCache.make_key(
+            chain=chain,
+            token_address=token_address,
+            threshold=threshold,
+            epoch=effective_epoch,
+        )
 
-            # ── Per-epoch AES key reuse (Bug 4 / 5 / 6 / 8 fix) ──
-            #
-            # Before this patch every file in a batch got a fresh
-            # ``os.urandom(32)`` AES key and a fresh IBE wrap, so a
-            # 1000-file corpus produced 1000 distinct ``encryptedAesKey``
-            # blobs on-chain even though every file belonged to the same
-            # ``(chain, token, threshold, epoch)`` bucket. Now we look up
-            # (or lazily miss-fill) an :class:`EpochAesKey` in
-            # ``epoch_aes_key_cache`` keyed by the same 4-tuple the
-            # decrypt-side :class:`GateKeyCache` uses, so N files in one
-            # epoch share one AES key + one IBE wrap.
-            #
-            # Threshold-zero collapse: the effective epoch is forced to
-            # 0 for threshold == 0 corpuses, matching the canister rule.
-            effective_epoch = 0 if threshold == 0 else current_epoch()
-            cache_key = EpochAesKeyCache.make_key(
+        def _mint_epoch_key() -> EpochAesKey:
+            from haven_cli.crypto.fee import mint_epoch_kek
+
+            raw, wrapped_b64 = mint_epoch_kek(
                 chain=chain,
                 token_address=token_address,
                 threshold=threshold,
                 epoch=effective_epoch,
             )
+            return EpochAesKey(raw_key=raw, encrypted_aes_key_b64=wrapped_b64)
 
-            def _mint_epoch_key() -> EpochAesKey:
-                # Miss-fill: encrypt_file_streaming_v3 with only ``aes_key``
-                # supplied wraps it once and returns the b64. We could
-                # call the wrapper directly, but doing the raw randomness
-                # + IBE wrap inline keeps this factory pure Python and
-                # trivially test-mockable.
-                from haven_cli.crypto.haven_aol_v3 import (
-                    _ibe_encrypt_aes_key_v3,
-                )
-                from haven_aol.v3 import compute_derivation_input_v3
-                import base64 as _base64
-                import os as _os
+        epoch_key = epoch_aes_key_cache.get_or_create(cache_key, _mint_epoch_key)
 
-                raw = _os.urandom(32)
-                deriv = compute_derivation_input_v3(
-                    chain=chain,
-                    token_address=token_address,
-                    threshold=threshold,
-                    epoch=effective_epoch,
-                )
-                wrapped_b64 = _base64.b64encode(
-                    _ibe_encrypt_aes_key_v3(raw, deriv)
-                ).decode("ascii")
-                return EpochAesKey(raw_key=raw, encrypted_aes_key_b64=wrapped_b64)
+        def on_encrypt_progress(chunk_index: int, source_bytes_processed: int) -> None:
+            self._schedule_encrypt_progress(
+                loop,
+                progress_futures,
+                context,
+                video_path,
+                source_bytes_processed,
+                file_size,
+                "encrypting",
+                chunk_index=chunk_index,
+                force=source_bytes_processed >= file_size,
+            )
 
-            epoch_key = epoch_aes_key_cache.get_or_create(cache_key, _mint_epoch_key)
-
-            def _run_encrypt() -> Dict[str, Any]:
-                return encrypt_file_streaming_v3(
-                    input_path=video_path,
-                    output_path=encrypted_path,
-                    chain=chain,
-                    token_address=token_address,
-                    threshold=threshold,
-                    cid=cid_value,
-                    chunk_size=chunk_size,
-                    epoch=effective_epoch,
-                    aes_key=epoch_key.raw_key,
-                    encrypted_aes_key_b64=epoch_key.encrypted_aes_key_b64,
-                )
-
-            encrypted = await asyncio.to_thread(_run_encrypt)
-
-        else:
-            gate = GateParams(
+        def _run_encrypt() -> Dict[str, Any]:
+            return encrypt_file_fee(
+                input_path=video_path,
+                output_path=encrypted_path,
                 chain=chain,
                 token_address=token_address,
                 threshold=threshold,
                 cid=cid_value,
+                chunk_size=chunk_size,
+                epoch=effective_epoch,
+                kek=epoch_key.raw_key,
+                wrapped_kek_b64=epoch_key.encrypted_aes_key_b64,
+                progress_callback=on_encrypt_progress,
             )
 
-            def on_encrypt_progress(chunk_index: int, source_bytes_processed: int) -> None:
-                self._schedule_encrypt_progress(
-                    loop,
-                    progress_futures,
-                    context,
-                    video_path,
-                    source_bytes_processed,
-                    file_size,
-                    "encrypting",
-                    chunk_index=chunk_index,
-                    force=source_bytes_processed >= file_size,
-                )
-
-            def _run_encrypt() -> Dict[str, Any]:
-                return encrypt_file_streaming(
-                    input_path=video_path,
-                    output_path=encrypted_path,
-                    private_key="",
-                    gate=gate,
-                    chunk_size=chunk_size,
-                    progress_callback=on_encrypt_progress,
-                )
-
-            encrypted = await asyncio.to_thread(_run_encrypt)
-            for fut in progress_futures:
-                await asyncio.wrap_future(fut)
+        encrypted = await asyncio.to_thread(_run_encrypt)
+        for fut in progress_futures:
+            await asyncio.wrap_future(fut)
+        progress_futures.clear()
 
         await self._report_encrypt_progress(
             context,

@@ -41,11 +41,12 @@ def _make_context(
     if encrypted:
         ctx.encryption_metadata = EncryptionMetadata(
             gate={
-                "version": 1,
+                "version": 3,
                 "cid": f"bafytest{index}",
-                "chain": "ethereum",
+                "chain": "EthMainnet",
                 "tokenAddress": "0x" + "b" * 40,
                 "threshold": "1",
+                "epoch": 0,
                 "encryptedAesKey": "abc123",
             }
         )

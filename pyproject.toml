@@ -54,6 +54,7 @@ dependencies = [
     "requests==2.34.2",
     "beautifulsoup4==4.15.0",
     "cryptography==50.0.2",
+    "cbor2==6.3.0",
 ]
 
 [project.optional-dependencies]

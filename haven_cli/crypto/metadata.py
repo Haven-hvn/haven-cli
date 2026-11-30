@@ -7,7 +7,7 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from haven_cli.crypto.gate_metadata import is_gate_metadata, parse_gate_metadata
+from haven_cli.crypto.gate_metadata import parse_gate_metadata
 from haven_cli.pipeline.context import EncryptionMetadata
 
 try:
@@ -67,11 +67,11 @@ async def save_encryption_metadata(
     file_path: Path,
     metadata: EncryptionMetadata,
 ) -> None:
-    """Save gate v1 metadata as a sidecar ``.encmeta`` file."""
-    from haven_cli.crypto.gate_metadata import gate_metadata_to_json
+    """Save gate metadata as a sidecar ``.encmeta`` file."""
+    from haven_cli.crypto.gate_metadata import gate_metadata_any_to_json
 
     metadata_path = file_path.with_suffix(file_path.suffix + ".encmeta")
-    metadata_path.write_text(gate_metadata_to_json(metadata.gate))
+    metadata_path.write_text(gate_metadata_any_to_json(metadata.gate))
 
 
 def verify_cid_format(cid: str) -> bool:

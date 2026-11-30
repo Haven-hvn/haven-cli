@@ -14,8 +14,12 @@ import pytest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from haven_cli.crypto.haven_aol_local import GateParams, decrypt_file_streaming
-import haven_cli.crypto.haven_aol_local as haven_aol_local
+import base64 as _base64
+
+import haven_cli.crypto.epoch_key_cache as epoch_key_cache_module
+import haven_cli.crypto.fee as fee_module
+from haven_cli.crypto.epoch_key_cache import EpochAesKeyCache
+from haven_cli.crypto.gate_key_cache import GateKeyCache
 from haven_cli.pipeline.context import EncryptionMetadata, PipelineContext
 from haven_cli.pipeline.results import ErrorCategory, StepResult
 from haven_cli.pipeline.events import EventType
@@ -39,8 +43,23 @@ TEST_ADDRESS = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
 
 @pytest.fixture(autouse=True)
 def _mock_haven_aol_ibe(monkeypatch) -> None:
-    """Mock IBE key wrapping for deterministic unit tests."""
-    monkeypatch.setattr(haven_aol_local, "_ibe_encrypt_aes_key", lambda aes_key, derivation_input: b"wrapped")
+    """Mock VetKD IBE wrap/unwrap so FEE encrypts without the canister."""
+
+    def fake_ibe(aes_key: bytes, derivation_input: bytes) -> bytes:
+        return b"FAKEIBE|" + aes_key
+
+    def fake_unwrap(*, chain, token_address, threshold, epoch,
+                    encrypted_aes_key_b64, cache) -> bytes:
+        raw = _base64.b64decode(encrypted_aes_key_b64)
+        assert raw.startswith(b"FAKEIBE|")
+        return raw[len(b"FAKEIBE|"):]
+
+    monkeypatch.setattr(fee_module, "_ibe_encrypt_aes_key_v3", fake_ibe)
+    monkeypatch.setattr(fee_module, "_unwrap_aes_key_v3", fake_unwrap)
+    monkeypatch.setattr(
+        epoch_key_cache_module, "epoch_aes_key_cache",
+        EpochAesKeyCache(persist_path=None),
+    )
 
 
 class TestEncryptProgressHelpers:
@@ -626,14 +645,14 @@ class TestEncryptStepProcess:
             "token_contract": TEST_ADDRESS,
         })
         video_file = tmp_path / "test.mp4"
-        video_file.write_bytes(b"x" * 250)
+        video_file.write_bytes(b"x" * 10000)
         context = PipelineContext(
             source_path=video_file,
             options={
                 "encrypt": True,
                 "evm_chain": "ethereum",
                 "access_pattern": "owner_only",
-                "encrypt_chunk_size": 80,
+                "encrypt_chunk_size": 4096,
             },
             video_id=42,
         )
@@ -661,7 +680,7 @@ class TestEncryptStepProcess:
             assert payload["video_id"] == 42
             assert "progress_percent" in payload
             assert payload["phase"] in ("hashing", "encrypting")
-            assert payload["bytes_total"] == 250
+            assert payload["bytes_total"] == 10000
         phases = {p["phase"] for p in progress_payloads}
         assert "hashing" in phases
         assert "encrypting" in phases
@@ -742,16 +761,17 @@ class TestEncryptStepDatabase:
         """Test saving encryption metadata to database."""
         step = EncryptStep()
 
-        from haven_cli.crypto.gate_metadata import build_gate_metadata
+        from haven_cli.crypto.gate_metadata import build_gate_metadata_v3
 
         metadata = EncryptionMetadata(
             ciphertext="/path/to/encrypted.enc",
-            gate=build_gate_metadata(
+            gate=build_gate_metadata_v3(
                 cid="sha256:hash123",
                 chain="EthMainnet",
                 token_address="0x" + "aa" * 20,
                 threshold=1,
-                encrypted_aes_key_b64="key-b64",
+                epoch=0,
+                encrypted_aes_key_b64="a2V5YjY0",
             ),
         )
 
@@ -788,16 +808,17 @@ class TestEncryptStepDatabase:
         """Test saving metadata when video doesn't exist."""
         step = EncryptStep()
 
-        from haven_cli.crypto.gate_metadata import build_gate_metadata
+        from haven_cli.crypto.gate_metadata import build_gate_metadata_v3
 
         metadata = EncryptionMetadata(
             ciphertext="/path/to/encrypted.enc",
-            gate=build_gate_metadata(
+            gate=build_gate_metadata_v3(
                 cid="sha256:hash123",
                 chain="EthMainnet",
                 token_address="0x" + "bb" * 20,
                 threshold=1,
-                encrypted_aes_key_b64="key-b64",
+                epoch=0,
+                encrypted_aes_key_b64="a2V5YjY0",
             ),
         )
 
@@ -824,16 +845,17 @@ class TestEncryptStepDatabase:
         """Test handling of database error during save."""
         step = EncryptStep()
 
-        from haven_cli.crypto.gate_metadata import build_gate_metadata
+        from haven_cli.crypto.gate_metadata import build_gate_metadata_v3
 
         metadata = EncryptionMetadata(
             ciphertext="/path/to/encrypted.enc",
-            gate=build_gate_metadata(
+            gate=build_gate_metadata_v3(
                 cid="sha256:hash123",
                 chain="EthMainnet",
                 token_address="0x" + "bb" * 20,
                 threshold=1,
-                encrypted_aes_key_b64="key-b64",
+                epoch=0,
+                encrypted_aes_key_b64="a2V5YjY0",
             ),
         )
 
@@ -855,24 +877,25 @@ class TestEncryptStepHelpers:
         """Test conversion of metadata to JSON."""
         step = EncryptStep()
 
-        from haven_cli.crypto.gate_metadata import build_gate_metadata
+        from haven_cli.crypto.gate_metadata import build_gate_metadata_v3
 
         metadata = EncryptionMetadata(
             ciphertext="/path/to/enc",
-            gate=build_gate_metadata(
+            gate=build_gate_metadata_v3(
                 cid="sha256:hash",
                 chain="EthMainnet",
                 token_address="0x" + "cc" * 20,
                 threshold=1,
-                encrypted_aes_key_b64="key-b64",
+                epoch=0,
+                encrypted_aes_key_b64="a2V5YjY0",
             ),
         )
 
         json_str = step._metadata_to_json(metadata)
         data = json.loads(json_str)
 
-        assert data["version"] == 1
-        assert data["encryptedAesKey"] == "key-b64"
+        assert data["version"] == 3
+        assert data["encryptedAesKey"] == "a2V5YjY0"
         assert data["chain"] == "EthMainnet"
 
     @pytest.mark.asyncio
@@ -933,29 +956,20 @@ class TestEncryptStepRealCryptoIntegration:
             context,
         )
 
-        # Decrypt the encrypted file via streaming API
+        # Decrypt the FEE file via the (stubbed) VetKD KEK release.
         encrypted_path = result["ciphertext_path"]
         assert os.path.exists(encrypted_path), "Encrypted file should exist"
 
-        gate = GateParams(
-            chain="EthMainnet",
-            token_address=TEST_ADDRESS,
-            threshold=1,
-            cid=access_conditions[0]["cid"],
+        from haven_cli.crypto.fee import decrypt_file_fee
+
+        decrypted_path = tmp_path / "decrypted.mp4"
+        decrypt_file_fee(
+            input_path=encrypted_path,
+            output_path=decrypted_path,
+            metadata=result["gate"],
+            cache=GateKeyCache(persist_path=None),
         )
-        # When HAVEN_ICP_IDENTITY_PEM_PATH is unset, decrypt fails fast with
-        # a clear error. When it is set (e.g. in CI), the call may reach the
-        # boundary node and fail with an ICP error. Either way, decrypt
-        # should raise RuntimeError.
-        monkeypatch.delenv("HAVEN_ICP_IDENTITY_PEM_PATH", raising=False)
-        with pytest.raises(RuntimeError):
-            decrypt_file_streaming(
-                input_path=encrypted_path,
-                output_path=tmp_path / "decrypted.mp4",
-                private_key=private_key,
-                encrypted_key_b64=result["encrypted_key"],
-                gate=gate,
-            )
+        assert decrypted_path.read_bytes() == original_content
 
     @pytest.mark.asyncio
     async def test_encrypted_file_different_from_original(self, tmp_path, monkeypatch):

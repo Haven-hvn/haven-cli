@@ -2,7 +2,7 @@
 
 Sibling of :mod:`haven_cli.crypto.gate_key_cache` (which caches
 canister-returned VetKey bundles for the **decrypt** path). This module
-caches the **encrypt-side** symmetric AES key used to seal file
+caches the **encrypt-side** epoch KEK that wraps each file's FEE CEK
 ciphertexts, so a single ``(chain, token, threshold, epoch)`` bucket can
 seal N files with one shared AES key and one shared IBE-wrapped key.
 

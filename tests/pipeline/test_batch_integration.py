@@ -45,11 +45,12 @@ def _make_context(
     if encrypted:
         ctx.encryption_metadata = EncryptionMetadata(
             gate={
-                "version": 1,
+                "version": 3,
                 "cid": f"bafytest{index:04d}",
-                "chain": "ethereum",
+                "chain": "EthMainnet",
                 "tokenAddress": "0x" + "b" * 40,
                 "threshold": "1",
+                "epoch": 0,
                 "encryptedAesKey": "abc123",
             }
         )
@@ -361,11 +362,11 @@ class TestVetKDCacheSingleCall:
     @pytest.mark.asyncio
     async def test_vetkd_fetched_once_for_multiple_files(self):
         import sys
-        import haven_cli.crypto.haven_aol_local as aol_local
+        import haven_cli.crypto.haven_aol_v3 as aol_v3
 
         # Reset the cache
-        original_cache = aol_local._cached_derived_public_key
-        aol_local._cached_derived_public_key = None
+        original_cache = aol_v3._cached_derived_public_key_v3
+        aol_v3._cached_derived_public_key_v3 = None
 
         # Mock vetkd_py as a module (it's imported locally inside functions)
         mock_vetkd = MagicMock()
@@ -373,22 +374,22 @@ class TestVetKDCacheSingleCall:
         mock_vetkd.ibe_encrypt.return_value = b"\x02" * 32
 
         try:
-            with patch("haven_cli.crypto.haven_aol_local.get_vetkd_public_key_b64") as mock_fetch, \
+            with patch("haven_cli.crypto.haven_aol_v3.get_vetkd_public_key_v3_b64") as mock_fetch, \
                  patch.dict(sys.modules, {"vetkd_py": mock_vetkd}):
                 # Return a fake b64 key
                 mock_fetch.return_value = "AAAA"  # valid base64
 
-                # Call _ibe_encrypt_aes_key 5 times
+                # Call the v3 IBE wrap 5 times (epoch-KEK wraps)
                 for _ in range(5):
-                    aol_local._ibe_encrypt_aes_key(
+                    aol_v3._ibe_encrypt_aes_key_v3(
                         aes_key=b"\x00" * 32,
                         derivation_input=b"test_input",
                     )
 
-                # get_vetkd_public_key_b64 called exactly once (cached after first)
+                # Derived public key fetched exactly once (cached after first)
                 mock_fetch.assert_called_once()
         finally:
-            aol_local._cached_derived_public_key = original_cache
+            aol_v3._cached_derived_public_key_v3 = original_cache
 
 
 class TestCleanupTimingBeforeSync:

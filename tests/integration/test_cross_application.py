@@ -19,7 +19,7 @@ from typing import Any, Dict
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from haven_cli.services.arkiv_sync import _build_payload, _build_attributes
-from haven_cli.crypto.gate_metadata import build_gate_metadata
+from haven_cli.crypto.gate_metadata import build_gate_metadata_v3
 from haven_cli.pipeline.context import (
     PipelineContext,
     VideoMetadata,
@@ -86,22 +86,24 @@ FORBIDDEN_FIELDS = {
 
 
 def _content_gate(**overrides: Any) -> EncryptionMetadata:
-    gate = build_gate_metadata(
+    gate = build_gate_metadata_v3(
         cid=overrides.get("cid", "sha256:content"),
         chain=overrides.get("chain", "EthMainnet"),
         token_address=overrides.get("token_address", "0x" + "11" * 20),
         threshold=1,
+        epoch=0,
         encrypted_aes_key_b64=overrides.get("encrypted_aes_key", "base64encryptedkey"),
     )
     return EncryptionMetadata(gate=gate, iv="base64iv")
 
 
 def _cid_gate(**overrides: Any) -> CidEncryptionMetadata:
-    gate = build_gate_metadata(
+    gate = build_gate_metadata_v3(
         cid=overrides.get("cid", "bafyencrypted"),
         chain=overrides.get("chain", "EthMainnet"),
         token_address=overrides.get("token_address", "0x" + "22" * 20),
         threshold=1,
+        epoch=0,
         encrypted_aes_key_b64=overrides.get("encrypted_aes_key", "cidencryptedkey"),
     )
     return CidEncryptionMetadata(gate=gate)
@@ -210,7 +212,7 @@ def validate_payload(payload: Dict[str, Any], encrypted: bool = False) -> None:
     # Validate gate structure if gated
     if encrypted:
         gate = json.loads(payload["gate"])
-        assert gate["version"] == 1
+        assert gate["version"] == 3
         assert gate["chain"] == "EthMainnet"
         assert gate["tokenAddress"] == "0x" + "11" * 20
         assert "encryptedAesKey" in gate
@@ -239,7 +241,7 @@ def validate_attributes(attributes: Dict[str, Any], encrypted: bool = False) -> 
 
     # Gate corpus for gated records (compact forms).
     if encrypted:
-        assert attributes["gate_type"] == 1
+        assert attributes["gate_type"] == 3
         assert isinstance(attributes["gate_type"], int)
         assert attributes["gate_token"] == "0x" + "11" * 20
         assert attributes["gate_chain"] == 1  # EthMainnet -> EIP-155
@@ -375,8 +377,8 @@ def test_encrypted_upload():
     assert video['isEncrypted'] == True
     assert video['pieceCid'] == TEST_PIECE_CID
     assert video['encryptionMetadata'] is not None
-    assert video['encryptionMetadata']['version'] == 1
-    assert video['cidEncryptionMetadata']['version'] == 1
+    assert video['encryptionMetadata']['version'] == 3
+    assert video['cidEncryptionMetadata']['version'] == 3
 
     print("✅ Encrypted upload test passed")
 

@@ -258,15 +258,16 @@ class TestDecryptFileCommand:
         encrypted_path = tmp_path / "encrypted.out"
         encrypted_path.write_bytes(b"cipher")
 
-        from haven_cli.crypto.gate_metadata import build_gate_metadata
+        from haven_cli.crypto.gate_metadata import build_gate_metadata_v3
 
         metadata = EncryptionMetadata(
             ciphertext=str(encrypted_path),
-            gate=build_gate_metadata(
+            gate=build_gate_metadata_v3(
                 cid="QmDecryptCid",
                 chain="EthMainnet",
                 token_address="0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
                 threshold=1,
+                epoch=0,
                 encrypted_aes_key_b64="d3JhcHBlZA==",
             ),
         )
@@ -283,22 +284,23 @@ class TestDecryptFileCommand:
                 )
 
     @pytest.mark.asyncio
-    async def test_decrypt_file_clamps_nft_gated_threshold(self, tmp_path, monkeypatch):
-        """NFT-gated metadata keeps value 0 on-chain but uses threshold 1 for derivation."""
+    async def test_decrypt_file_passes_v3_gate_to_fee(self, tmp_path, monkeypatch):
+        """v3 gate metadata is normalized and handed to the FEE decryptor."""
         monkeypatch.setenv("HAVEN_ICP_IDENTITY_PEM_PATH", "/tmp/fake-id.pem")
         encrypted_path = tmp_path / "encrypted.out"
         encrypted_path.write_bytes(b"cipher")
         output_path = tmp_path / "decrypted.bin"
 
-        from haven_cli.crypto.gate_metadata import build_gate_metadata
+        from haven_cli.crypto.gate_metadata import build_gate_metadata_v3
 
         metadata = EncryptionMetadata(
             ciphertext=str(encrypted_path),
-            gate=build_gate_metadata(
+            gate=build_gate_metadata_v3(
                 cid="QmDecryptCid",
                 chain="EthMainnet",
                 token_address="0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
                 threshold=1,
+                epoch=0,
                 encrypted_aes_key_b64="d3JhcHBlZA==",
             ),
         )
@@ -306,14 +308,14 @@ class TestDecryptFileCommand:
         captured: dict[str, object] = {}
 
         def fake_decrypt(**kwargs: object) -> None:
-            captured["gate"] = kwargs["gate"]
+            captured["metadata"] = kwargs["metadata"]
 
         with patch(
             "haven_cli.cli.download.load_encryption_metadata_by_cid",
             new=AsyncMock(return_value=metadata),
         ):
             with patch(
-                "haven_cli.cli.download.decrypt_file_streaming",
+                "haven_cli.cli.download.decrypt_file_fee",
                 side_effect=fake_decrypt,
             ):
                 await _decrypt_file(
@@ -322,8 +324,10 @@ class TestDecryptFileCommand:
                     cid="QmDecryptCid",
                 )
 
-        gate = captured["gate"]
-        assert gate.threshold == 1
+        gate = captured["metadata"]
+        assert gate["version"] == 3
+        assert gate["threshold"] == 1
+        assert gate["epoch"] == 0
 
 
 
