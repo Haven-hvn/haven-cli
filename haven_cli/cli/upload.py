@@ -144,12 +144,22 @@ def upload(
             "Supported: EthMainnet, EthSepolia, ArbitrumOne, BaseMainnet, OptimismMainnet."
         ),
     ),
+    gate_type: Optional[int] = typer.Option(
+        None,
+        "--gate-type",
+        help=(
+            "Gating mode (gate_type on Arkiv). "
+            "1 = 1:1 per-CID standalone gating (no epoch), "
+            "3 = per-epoch rotation (reduces canister calls, default)."
+        ),
+    ),
     encryption_version: Optional[int] = typer.Option(
         None,
         "--encryption-version",
         help=(
-            "Encryption algorithm version. "
-            "1 = AES key per file (default), 3 = AES key per epoch (reduces canister calls)."
+            "Legacy alias for --gate-type (1 = per-CID, 3 = per-epoch). "
+            "Prefer --gate-type: these select a gating mode, not an "
+            "encryption format version (FEE is always the wire format)."
         ),
     ),
     no_dedup: bool = typer.Option(
@@ -230,11 +240,19 @@ def upload(
     configured_token_standard = token_standard or get_config_value("token_standard", None)
     configured_owner_wallet = owner_wallet or get_config_value("owner_wallet", None)
     configured_nft_contract = nft_contract or get_config_value("nft_contract", None)
-    configured_encryption_version = encryption_version or get_config_value("encryption_version", 3)
-    if configured_encryption_version not in (1, 3):
+    # Gate mode: --gate-type wins, then --encryption-version (legacy alias),
+    # then pipeline.gate_type, then pipeline.encryption_version, default 3.
+    configured_gate_type = gate_type
+    if configured_gate_type is None:
+        configured_gate_type = encryption_version
+    if configured_gate_type is None:
+        configured_gate_type = get_config_value("gate_type", None)
+    if configured_gate_type is None:
+        configured_gate_type = get_config_value("encryption_version", 3)
+    if configured_gate_type not in (1, 3):
         console.print(
-            f"[red]✗[/red] Unsupported encryption version {configured_encryption_version!r}. "
-            "Supported: 1 (per-file) or 3 (per-epoch)."
+            f"[red]✗[/red] Unsupported gate type {configured_gate_type!r}. "
+            "Supported: 1 (1:1 per-CID) or 3 (per-epoch)."
         )
         raise typer.Exit(code=1)
     if encryption_enabled:
@@ -311,7 +329,8 @@ def upload(
         "token_standard": configured_token_standard,
         "owner_wallet": configured_owner_wallet,
         "nft_contract": configured_nft_contract,
-        "encryption_version": configured_encryption_version,
+        "gate_type": configured_gate_type,
+        "encryption_version": configured_gate_type,
     }
     
     # Create pipeline context

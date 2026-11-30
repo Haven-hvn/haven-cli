@@ -176,10 +176,15 @@ class PipelineConfig:
     token_standard: Optional[str] = None
     owner_wallet: Optional[str] = None
     nft_contract: Optional[str] = None
-    # Encryption version: 3 = corpus-scoped gate metadata (v3, default,
-    # per-epoch AES key reuse via EpochAesKeyCache — see
-    # haven_cli/crypto/epoch_key_cache.py),
-    # 1 = CID-bound gate metadata (v1, legacy).
+    # Gate mode (``gate_type`` on Arkiv; ``gate["version"]`` numerically):
+    # 1 = 1:1 per-CID standalone gating (KEK bound to one CID, no epoch),
+    # 3 = per-epoch rotation (KEK bound to (chain, token, threshold, epoch),
+    # per-epoch KEK reuse via EpochAesKeyCache — see
+    # haven_cli/crypto/epoch_key_cache.py). Default 3.
+    # ``encryption_version`` is the legacy alias for the same knob and is
+    # honored when ``gate_type`` is unset.
+    gate_type: Optional[int] = None
+    # Legacy alias for ``gate_type`` (kept for backward compat).
     encryption_version: int = 3
 
     
@@ -586,6 +591,12 @@ def _load_from_env(config: HavenConfig, prefix: str) -> HavenConfig:
         config.pipeline.owner_wallet = env_val
     if env_val := os.environ.get(f"{prefix}NFT_CONTRACT"):
         config.pipeline.nft_contract = env_val
+    if env_val := os.environ.get(f"{prefix}GATE_TYPE"):
+        with suppress(ValueError):
+            config.pipeline.gate_type = int(env_val)
+    if env_val := os.environ.get(f"{prefix}ENCRYPTION_VERSION"):
+        with suppress(ValueError):
+            config.pipeline.encryption_version = int(env_val)
     if env_val := os.environ.get(f"{prefix}UPLOAD_ENABLED"):
         config.pipeline.upload_enabled = env_val.lower() in ("true", "1", "yes")
     if env_val := os.environ.get(f"{prefix}FILECOIN_WITH_CDN"):

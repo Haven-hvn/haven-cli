@@ -17,7 +17,10 @@ from rich.table import Table
 from haven_cli.config import load_config
 from haven_cli.js_runtime.manager import JSBridgeManager, js_call
 from haven_cli.js_runtime.protocol import JSRuntimeMethods
-from haven_cli.crypto.gate_metadata import GATE_METADATA_VERSION_V3
+from haven_cli.crypto.gate_metadata import (
+    GATE_METADATA_VERSION,
+    GATE_METADATA_VERSION_V3,
+)
 from haven_cli.crypto.fee import FileRangeSource, decrypt_file_fee, decrypt_range
 from haven_cli.services.evm_utils import normalize_haven_aol_chain
 from haven_cli.crypto import (
@@ -266,16 +269,23 @@ async def _decrypt_file(
 
     gate_dict = metadata.gate
     version = gate_dict.get("version")
-    if isinstance(version, bool) or version != GATE_METADATA_VERSION_V3:
+    if isinstance(version, bool) or version not in (
+        GATE_METADATA_VERSION,
+        GATE_METADATA_VERSION_V3,
+    ):
         raise ValueError(f"Unsupported gate metadata version: {version!r}")
 
     token_address = str(gate_dict.get("tokenAddress", "")).strip()
     if not token_address:
-        raise ValueError("Encryption metadata missing tokenAddress (gate v3)")
+        raise ValueError(
+            f"Encryption metadata missing tokenAddress (gate v{version})"
+        )
 
     chain_raw = str(gate_dict.get("chain", "")).strip()
     if not chain_raw:
-        raise ValueError("Encryption metadata is missing chain (gate v3)")
+        raise ValueError(
+            f"Encryption metadata is missing chain (gate v{version})"
+        )
 
     raw_threshold = gate_dict.get("threshold")
     if raw_threshold is None or isinstance(raw_threshold, bool):
@@ -287,45 +297,64 @@ async def _decrypt_file(
     if threshold < 0:
         raise ValueError("Invalid gate threshold in encryption metadata")
 
-    raw_epoch = gate_dict.get("epoch")
-    if raw_epoch is None or isinstance(raw_epoch, bool):
-        raise ValueError("Encryption metadata is missing epoch (gate v3)")
-    try:
-        epoch = int(str(raw_epoch))
-    except (TypeError, ValueError) as exc:
-        raise ValueError("Invalid gate epoch in encryption metadata") from exc
-    if epoch < 0:
-        raise ValueError("Invalid gate epoch in encryption metadata")
-
     encrypted_aes_key = metadata.encrypted_aes_key.strip()
     if not encrypted_aes_key:
-        raise ValueError("Encryption metadata missing encryptedAesKey (gate v3)")
+        raise ValueError(
+            f"Encryption metadata missing encryptedAesKey (gate v{version})"
+        )
 
-    v3_gate = {
-        **gate_dict,
-        "version": GATE_METADATA_VERSION_V3,
-        "chain": normalize_haven_aol_chain(chain_raw),
-        "tokenAddress": token_address,
-        "threshold": threshold,
-        "epoch": epoch,
-        "encryptedAesKey": encrypted_aes_key,
-    }
+    if version == GATE_METADATA_VERSION:
+        # Mode 1 (1:1 per-CID): requires cid, forbids epoch.
+        cid_value = str(gate_dict.get("cid") or cid or "").strip()
+        if not cid_value:
+            raise ValueError("Encryption metadata missing cid (gate v1)")
+        if "epoch" in gate_dict and gate_dict.get("epoch") is not None:
+            raise ValueError("Gate v1 must not carry epoch")
+        gate = {
+            **gate_dict,
+            "version": GATE_METADATA_VERSION,
+            "chain": normalize_haven_aol_chain(chain_raw),
+            "tokenAddress": token_address,
+            "threshold": str(threshold),
+            "cid": cid_value,
+            "encryptedAesKey": encrypted_aes_key,
+        }
+    else:
+        raw_epoch = gate_dict.get("epoch")
+        if raw_epoch is None or isinstance(raw_epoch, bool):
+            raise ValueError("Encryption metadata is missing epoch (gate v3)")
+        try:
+            epoch = int(str(raw_epoch))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid gate epoch in encryption metadata") from exc
+        if epoch < 0:
+            raise ValueError("Invalid gate epoch in encryption metadata")
+        gate = {
+            **gate_dict,
+            "version": GATE_METADATA_VERSION_V3,
+            "chain": normalize_haven_aol_chain(chain_raw),
+            "tokenAddress": token_address,
+            "threshold": threshold,
+            "epoch": epoch,
+            "encryptedAesKey": encrypted_aes_key,
+        }
 
     if (range_offset is None) != (range_length is None):
         raise ValueError("--offset and --length must be supplied together")
 
     def _run_decrypt(target_output: Path) -> None:
         if range_offset is not None:
+            assert range_length is not None
             data = decrypt_range(
                 FileRangeSource(input_path), range_offset, range_length,
-                metadata=v3_gate,
+                metadata=gate,
             )
             target_output.write_bytes(data)
         else:
             decrypt_file_fee(
                 input_path=input_path,
                 output_path=target_output,
-                metadata=v3_gate,
+                metadata=gate,
             )
 
     if input_path.resolve() == output_path.resolve():

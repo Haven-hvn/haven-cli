@@ -2,13 +2,16 @@
 
 Ciphertext formats no longer live here: FEE (FRC-0120) in
 :mod:`haven_cli.crypto.fee` is Haven's only encryption format. This module
-keeps the version-agnostic pieces the FEE key composition reuses:
+keeps the pieces the FEE key composition reuses:
 
   * :func:`derivation_threshold_from_access_condition` — access-condition
     threshold mapping used by the pipeline.
   * :func:`_vetkd_unwrap_aes_key` — transport-unwrap + IBE-decrypt chain
-    that recovers a wrapped key (today: the FEE epoch KEK) from a canister
-    key release.
+    that recovers a wrapped key from a canister key release.
+  * v1 (per-CID, ``gate_type=1``) KEK helpers — :func:`mint_cid_kek` and
+    :func:`_unwrap_aes_key_v1` — for standalone 1:1 gating with no epoch.
+    v3 (per-epoch, ``gate_type=3``) KEK helpers live in
+    :mod:`haven_cli.crypto.haven_aol_v3`.
 """
 
 from __future__ import annotations
@@ -158,4 +161,115 @@ def _vetkd_unwrap_aes_key(
     return bytes(aes_key)
 
 
-__all__ = ["derivation_threshold_from_access_condition"]
+_cached_derived_public_key_v1: bytes | None = None
+
+
+def compute_derivation_input_v1(
+    *, chain: str, token_address: str, threshold: int, cid: str
+) -> bytes:
+    """Compute the v1 (per-CID) derivation input.
+
+    Thin wrapper over :func:`haven_aol.core.compute_derivation_input`
+    (``"accessol:{chain}:{token}:{threshold}:{cid}"`` SHA-256). Kept here
+    so :mod:`haven_cli.crypto.fee` never imports the v1 SDK directly.
+    """
+    from haven_aol.core import compute_derivation_input as _core_deriv
+
+    return _core_deriv(
+        chain=chain, token_address=token_address, threshold=threshold, cid=cid
+    )
+
+
+def _get_or_cache_derived_public_key_v1() -> bytes:
+    """Return the cached v1 VetKD derived public key (context ``accessol_v1``)."""
+    global _cached_derived_public_key_v1
+    if _cached_derived_public_key_v1 is not None:
+        return _cached_derived_public_key_v1
+    try:
+        import vetkd_py
+    except ImportError as exc:
+        raise RuntimeError(
+            "vetkd_py package is required for Haven-AOL v1 IBE encryption. "
+            "Install it from the vetkd_py/ directory: pip install ./vetkd_py"
+        ) from exc
+    from haven_cli.services.haven_aol_icp import get_vetkd_public_key_b64
+
+    verification_key_b64 = get_vetkd_public_key_b64()
+    verification_key_bytes = base64.b64decode(verification_key_b64)
+    derived_public_key = vetkd_py.deserialize_derived_public_key(
+        verification_key_bytes
+    )
+    _cached_derived_public_key_v1 = derived_public_key
+    logger.debug("VetKD v1 derived public key cached (first fetch)")
+    return derived_public_key
+
+
+def _ibe_encrypt_aes_key_v1(aes_key: bytes, derivation_input: bytes) -> bytes:
+    """IBE-wrap an AES key under the v1 derived public key."""
+    try:
+        import vetkd_py
+    except ImportError as exc:
+        raise RuntimeError(
+            "vetkd_py package is required for Haven-AOL v1 IBE encryption. "
+            "Install it from the vetkd_py/ directory: pip install ./vetkd_py"
+        ) from exc
+    derived_public_key = _get_or_cache_derived_public_key_v1()
+    return vetkd_py.ibe_encrypt(
+        derived_public_key_bytes=derived_public_key,
+        identity_bytes=derivation_input,
+        plaintext=aes_key,
+    )
+
+
+def mint_cid_kek(
+    *, chain: str, token_address: str, threshold: int, cid: str
+) -> tuple[bytes, str]:
+    """Mint a fresh per-CID (gate mode 1) KEK and IBE-wrap it under v1."""
+    kek = os.urandom(32)
+    derivation_input = compute_derivation_input_v1(
+        chain=chain, token_address=token_address, threshold=threshold, cid=cid
+    )
+    wrapped = _ibe_encrypt_aes_key_v1(kek, derivation_input)
+    return kek, base64.b64encode(wrapped).decode("ascii")
+
+
+def _unwrap_aes_key_v1(
+    *,
+    chain: str,
+    token_address: str,
+    threshold: int,
+    cid: str,
+    encrypted_aes_key_b64: str,
+) -> bytes:
+    """Recover a per-CID (gate mode 1) KEK via one ``requestDecryptionKey``.
+
+    No cache: each CID is its own VetKD bucket, so a release cannot be
+    shared across files (unlike the per-epoch v3 cache).
+    """
+    from haven_cli.services.haven_aol_icp import request_decryption_key
+
+    derivation_input = compute_derivation_input_v1(
+        chain=chain, token_address=token_address, threshold=threshold, cid=cid
+    )
+    response = request_decryption_key(
+        chain=chain,
+        token_address=token_address,
+        threshold=threshold,
+        cid=cid,
+    )
+    verification_key_b64 = base64.b64encode(
+        bytes(response.verification_key)
+    ).decode("ascii")
+    return _vetkd_unwrap_aes_key(
+        encrypted_canister_key=bytes(response.encrypted_key),
+        verification_key_b64=verification_key_b64,
+        derivation_input=derivation_input,
+        encrypted_aes_key_b64=encrypted_aes_key_b64,
+    )
+
+
+__all__ = [
+    "derivation_threshold_from_access_condition",
+    "compute_derivation_input_v1",
+    "mint_cid_kek",
+]

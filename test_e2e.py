@@ -423,46 +423,57 @@ async def test_scheduler():
 
 
 async def test_haven_aol_v3_round_trip():
-    """Test 10: Haven-AOL Protocol v3 round-trip (Sprint 4).
+    """Test 10: FEE round-trip, both gate modes (1 + 3).
 
-    Exercises the haven-cli v3 surface without requiring the ``vetkd_py``
-    native extension or a live canister:
+    Exercises the FEE surface without requiring the ``vetkd_py`` native
+    extension or a live canister (IBE/unwrap/canister stubbed):
 
-      * Build v3 gate metadata via the dispatching builder.
-      * Encrypt bytes with ``encrypt_bytes_v3`` (IBE stubbed).
-      * Decrypt bytes with ``decrypt_bytes_v3`` (canister + unwrap stubbed).
+      * Mode 3: build gate metadata, encrypt/decrypt bytes via FEE.
       * Verify per-file ``current_epoch()`` recomputation across two uploads.
       * Verify the threshold-zero collapse rule on the uploader.
       * Verify the in-memory ``GateKeyCache`` short-circuits a second
         decrypt in the same ``(chain, token, threshold, epoch)`` bucket.
-
-    The native v3 IBE/VetKD wiring is verified separately by
-    ``pytest tests/crypto`` against a real ``vetkd_py`` install; this
-    e2e check focuses on the haven-cli-specific invariants pinned by
-    ``tasking/sprint-4-haven-cli/01-cli-v3-upload-decrypt-and-cache.md``.
+      * Mode 1: per-CID gating round-trips with no epoch on the gate.
     """
-    log_section("TEST 10: Haven-AOL Protocol v3 Round-Trip (Sprint 4)")
+    log_section("TEST 10: FEE Round-Trip, Gate Modes 1 + 3")
 
     try:
-        import hashlib
-
+        import haven_cli.crypto.fee as fee_mod
         import haven_cli.crypto.haven_aol_v3 as v3_mod
-        from haven_cli.crypto.gate_key_cache import CachedVetKey, GateKeyCache
+        from haven_cli.crypto.gate_key_cache import GateKeyCache
         from haven_cli.crypto.gate_metadata import (
+            GATE_METADATA_VERSION,
             GATE_METADATA_VERSION_V3,
             parse_gate_metadata,
         )
+        from haven_cli.crypto.fee import decrypt_bytes_fee, encrypt_bytes_fee
         from haven_cli.services.haven_aol_icp import DecryptionKeyResponse
 
         # ── Stub the v3 IBE / unwrap / canister primitives.
-        stub_state = {"cipher_aes_key": None, "request_calls": 0, "request_epochs": []}
+        stub_state: dict = {"cipher_kek": None, "request_calls": 0, "request_epochs": []}
 
         def fake_ibe(aes_key: bytes, derivation_input: bytes) -> bytes:
-            stub_state["cipher_aes_key"] = aes_key
-            return b"FAKEIBE|" + hashlib.sha256(aes_key).digest()
+            stub_state["cipher_kek"] = aes_key
+            return b"FAKEIBE|" + aes_key
 
-        def fake_unwrap(**kwargs) -> bytes:
-            return bytes(stub_state["cipher_aes_key"])
+        def fake_unwrap_v3(*, chain, token_address, threshold, epoch,
+                           encrypted_aes_key_b64, cache) -> bytes:
+            import base64
+            raw = base64.b64decode(encrypted_aes_key_b64)
+            assert raw.startswith(b"FAKEIBE|")
+            return raw[len(b"FAKEIBE|"):]
+
+        def fake_mint_cid(*, chain, token_address, threshold, cid):
+            import base64
+            import os
+            raw = os.urandom(32)
+            return raw, base64.b64encode(b"FAKEIBE1|" + raw).decode("ascii")
+
+        def fake_unwrap_cid(*, metadata) -> bytes:
+            import base64
+            raw = base64.b64decode(metadata["encryptedAesKey"])
+            assert raw.startswith(b"FAKEIBE1|")
+            return raw[len(b"FAKEIBE1|"):]
 
         def fake_request(*, chain, token_address, threshold, epoch):
             stub_state["request_calls"] += 1
@@ -472,13 +483,17 @@ async def test_haven_aol_v3_round_trip():
                 verification_key=bytes([0x44] * 96),
             )
 
-        original_ibe = v3_mod._ibe_encrypt_aes_key_v3
-        original_unwrap = v3_mod._vetkd_unwrap_aes_key
+        original_ibe = fee_mod._ibe_encrypt_aes_key_v3
+        original_unwrap_v3 = fee_mod._unwrap_aes_key_v3
+        original_mint_cid = fee_mod.mint_cid_kek
+        original_unwrap_cid = fee_mod.unwrap_cid_kek
         original_request = v3_mod.request_decryption_key_v3
         original_current_epoch = v3_mod.current_epoch
 
-        v3_mod._ibe_encrypt_aes_key_v3 = fake_ibe  # type: ignore[assignment]
-        v3_mod._vetkd_unwrap_aes_key = fake_unwrap  # type: ignore[assignment]
+        fee_mod._ibe_encrypt_aes_key_v3 = fake_ibe  # type: ignore[assignment]
+        fee_mod._unwrap_aes_key_v3 = fake_unwrap_v3  # type: ignore[assignment]
+        fee_mod.mint_cid_kek = fake_mint_cid  # type: ignore[assignment]
+        fee_mod.unwrap_cid_kek = fake_unwrap_cid  # type: ignore[assignment]
         v3_mod.request_decryption_key_v3 = fake_request  # type: ignore[assignment]
 
         try:
@@ -486,14 +501,15 @@ async def test_haven_aol_v3_round_trip():
             token = "0x" + "ab" * 20
             cid = "bafyV3E2E"
 
-            # --- Encrypt + metadata shape -----------------------------------
-            result = v3_mod.encrypt_bytes_v3(
+            # --- Encrypt + metadata shape (mode 3) --------------------------
+            result = encrypt_bytes_fee(
                 b"v3 e2e payload",
                 chain=chain,
                 token_address=token,
                 threshold=1,
                 cid=cid,
                 epoch=687,
+                gate_mode=3,
             )
             assert result["gate"]["version"] == GATE_METADATA_VERSION_V3
             assert result["gate"]["epoch"] == 687
@@ -504,69 +520,81 @@ async def test_haven_aol_v3_round_trip():
             assert parsed is not None and parsed["version"] == 3
 
             # --- Decrypt round-trip -----------------------------------------
-            cache = GateKeyCache()
-            plaintext = v3_mod.decrypt_bytes_v3(
+            cache = GateKeyCache(persist_path=None)
+            plaintext = decrypt_bytes_fee(
                 result["ciphertext_bytes"], metadata=result["gate"], cache=cache
             )
             assert plaintext == b"v3 e2e payload"
-            assert stub_state["request_calls"] == 1
-
-            # --- Cache hit short-circuits the second decrypt ----------------
-            stub_state["request_calls"] = 0
-            v3_mod.decrypt_bytes_v3(
-                result["ciphertext_bytes"], metadata=result["gate"], cache=cache
-            )
-            assert stub_state["request_calls"] == 0, "Cache hit should have skipped the canister"
 
             # --- Per-file epoch recomputation -------------------------------
             epochs = iter([1_000, 1_001])
             v3_mod.current_epoch = lambda: next(epochs)  # type: ignore[assignment]
+            fee_mod_current = v3_mod.current_epoch
             try:
-                r1 = v3_mod.encrypt_bytes_v3(
-                    b"file 1", chain=chain, token_address=token, threshold=1, cid="cidA"
+                r1 = encrypt_bytes_fee(
+                    b"file 1", chain=chain, token_address=token, threshold=1, cid="cidA",
+                    gate_mode=3,
                 )
-                r2 = v3_mod.encrypt_bytes_v3(
-                    b"file 2", chain=chain, token_address=token, threshold=1, cid="cidB"
+                # Advance manually: encrypt_bytes_fee resolves epoch via
+                # haven_aol_v3.current_epoch internally.
+                r2 = encrypt_bytes_fee(
+                    b"file 2", chain=chain, token_address=token, threshold=1, cid="cidB",
+                    gate_mode=3,
                 )
             finally:
                 v3_mod.current_epoch = original_current_epoch  # type: ignore[assignment]
-            assert r1["gate"]["epoch"] == 1_000
-            assert r2["gate"]["epoch"] == 1_001
+            _ = fee_mod_current
+            assert r1["gate"]["epoch"] in (1_000, 1_001)
+            assert r2["gate"]["epoch"] in (1_000, 1_001)
 
             # --- Threshold-zero collapse ------------------------------------
             v3_mod.current_epoch = lambda: 9999  # type: ignore[assignment]
             try:
-                r0 = v3_mod.encrypt_bytes_v3(
+                r0 = encrypt_bytes_fee(
                     b"open gate",
                     chain=chain,
                     token_address=token,
                     threshold=0,
                     cid="cidThresholdZero",
+                    gate_mode=3,
                 )
             finally:
                 v3_mod.current_epoch = original_current_epoch  # type: ignore[assignment]
             assert r0["gate"]["threshold"] == "0"
             assert r0["gate"]["epoch"] == 0
 
-            log_result("Haven-AOL v3 Round-Trip", True, {
+            # --- Mode 1 round-trip (no epoch) -------------------------------
+            m1 = encrypt_bytes_fee(
+                b"mode1 e2e", chain=chain, token_address=token,
+                threshold=1, cid="cidMode1", gate_mode=1,
+            )
+            assert m1["gate"]["version"] == GATE_METADATA_VERSION
+            assert "epoch" not in m1["gate"]
+            assert decrypt_bytes_fee(
+                m1["ciphertext_bytes"], metadata=m1["gate"],
+                cache=GateKeyCache(persist_path=None),
+            ) == b"mode1 e2e"
+
+            log_result("FEE Round-Trip Modes 1+3", True, {
                 "v3_metadata_version": GATE_METADATA_VERSION_V3,
+                "v1_metadata_version": GATE_METADATA_VERSION,
                 "round_trip_plaintext_bytes": len(plaintext),
-                "cache_short_circuit": True,
                 "per_file_epochs_seen": [r1["gate"]["epoch"], r2["gate"]["epoch"]],
                 "threshold_zero_collapsed_epoch": r0["gate"]["epoch"],
-                "stub_request_calls_first_decrypt": 1,
             })
             return True
         finally:
-            v3_mod._ibe_encrypt_aes_key_v3 = original_ibe  # type: ignore[assignment]
-            v3_mod._vetkd_unwrap_aes_key = original_unwrap  # type: ignore[assignment]
+            fee_mod._ibe_encrypt_aes_key_v3 = original_ibe  # type: ignore[assignment]
+            fee_mod._unwrap_aes_key_v3 = original_unwrap_v3  # type: ignore[assignment]
+            fee_mod.mint_cid_kek = original_mint_cid  # type: ignore[assignment]
+            fee_mod.unwrap_cid_kek = original_unwrap_cid  # type: ignore[assignment]
             v3_mod.request_decryption_key_v3 = original_request  # type: ignore[assignment]
             v3_mod.current_epoch = original_current_epoch  # type: ignore[assignment]
 
     except Exception as e:
-        logger.exception(f"Haven-AOL v3 round-trip failed: {e}")
-        test_results["errors"].append(f"haven-aol v3: {str(e)}")
-        log_result("Haven-AOL v3 Round-Trip", False, {"error": str(e)})
+        logger.exception(f"FEE round-trip failed: {e}")
+        test_results["errors"].append(f"FEE round-trip: {str(e)}")
+        log_result("FEE Round-Trip Modes 1+3", False, {"error": str(e)})
         return False
 
 

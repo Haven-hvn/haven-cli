@@ -705,13 +705,12 @@ class EncryptStep(ConditionalStep):
             cid_value = f"sha256:{original_hash}"
         gate_condition["cid"] = cid_value
 
-        from haven_cli.crypto.fee import DEFAULT_CHUNK_SIZE, encrypt_file_fee
-        from haven_cli.crypto.epoch_key_cache import (
-            EpochAesKey,
-            EpochAesKeyCache,
-            epoch_aes_key_cache,
+        from haven_cli.crypto.fee import (
+            DEFAULT_CHUNK_SIZE,
+            GATE_MODE_PER_CID,
+            GATE_MODE_PER_EPOCH,
+            encrypt_file_fee,
         )
-        from haven_aol.v3 import current_epoch
 
         chunk_size_raw = context.options.get("encrypt_chunk_size") or self._config.get(
             "encrypt_chunk_size",
@@ -721,31 +720,62 @@ class EncryptStep(ConditionalStep):
 
         encrypted_path = f"{video_path}.encrypted"
 
-        # The epoch key is the FEE KEK: one IBE wrap per
-        # (chain, token, threshold, epoch) bucket seals every file in the
-        # bucket, while each file still gets a fresh CEK inside its FEE
-        # envelope (FRC-0120 forbids CEK reuse). Threshold-zero collapse:
-        # the effective epoch is forced to 0, matching the canister rule.
-        effective_epoch = 0 if threshold == 0 else current_epoch()
-        cache_key = EpochAesKeyCache.make_key(
-            chain=chain,
-            token_address=token_address,
-            threshold=threshold,
-            epoch=effective_epoch,
-        )
+        # Gate mode (``gate_type``): 1 = 1:1 per-CID (fresh KEK per file,
+        # no epoch), 3 = per-epoch rotation (one KEK per bucket, shared via
+        # the epoch cache). Both emit the identical FEE wire format; only
+        # the KEK derivation and gate metadata differ.
+        raw_mode = context.options.get("gate_type")
+        if raw_mode is None:
+            raw_mode = context.options.get("encryption_version")
+        if raw_mode is None:
+            pipeline_cfg = self._config.get("pipeline")
+            raw_mode = getattr(pipeline_cfg, "gate_type", None) if pipeline_cfg is not None else None
+            if raw_mode is None:
+                raw_mode = getattr(pipeline_cfg, "encryption_version", None) if pipeline_cfg is not None else None
+            if raw_mode is None:
+                raw_mode = self._config.get("gate_type", self._config.get("encryption_version", 3))
+        try:
+            gate_mode = int(raw_mode)
+        except (TypeError, ValueError):
+            raise ValueError(f"Unsupported gate type {raw_mode!r}: expected 1 or 3")
+        if gate_mode not in (GATE_MODE_PER_CID, GATE_MODE_PER_EPOCH):
+            raise ValueError(f"Unsupported gate type {gate_mode!r}: expected 1 or 3")
 
-        def _mint_epoch_key() -> EpochAesKey:
-            from haven_cli.crypto.fee import mint_epoch_kek
+        epoch_key = None
+        effective_epoch: int | None = None
+        if gate_mode == GATE_MODE_PER_EPOCH:
+            from haven_cli.crypto.epoch_key_cache import (
+                EpochAesKey,
+                EpochAesKeyCache,
+                epoch_aes_key_cache,
+            )
+            from haven_aol.v3 import current_epoch
 
-            raw, wrapped_b64 = mint_epoch_kek(
+            # The epoch key is the FEE KEK: one IBE wrap per
+            # (chain, token, threshold, epoch) bucket seals every file in the
+            # bucket, while each file still gets a fresh CEK inside its FEE
+            # envelope (FRC-0120 forbids CEK reuse). Threshold-zero collapse:
+            # the effective epoch is forced to 0, matching the canister rule.
+            effective_epoch = 0 if threshold == 0 else current_epoch()
+            cache_key = EpochAesKeyCache.make_key(
                 chain=chain,
                 token_address=token_address,
                 threshold=threshold,
                 epoch=effective_epoch,
             )
-            return EpochAesKey(raw_key=raw, encrypted_aes_key_b64=wrapped_b64)
 
-        epoch_key = epoch_aes_key_cache.get_or_create(cache_key, _mint_epoch_key)
+            def _mint_epoch_key() -> EpochAesKey:
+                from haven_cli.crypto.fee import mint_epoch_kek
+
+                raw, wrapped_b64 = mint_epoch_kek(
+                    chain=chain,
+                    token_address=token_address,
+                    threshold=threshold,
+                    epoch=effective_epoch,  # type: ignore[arg-type]
+                )
+                return EpochAesKey(raw_key=raw, encrypted_aes_key_b64=wrapped_b64)
+
+            epoch_key = epoch_aes_key_cache.get_or_create(cache_key, _mint_epoch_key)
 
         def on_encrypt_progress(chunk_index: int, source_bytes_processed: int) -> None:
             self._schedule_encrypt_progress(
@@ -761,6 +791,19 @@ class EncryptStep(ConditionalStep):
             )
 
         def _run_encrypt() -> Dict[str, Any]:
+            if gate_mode == GATE_MODE_PER_CID:
+                return encrypt_file_fee(
+                    input_path=video_path,
+                    output_path=encrypted_path,
+                    chain=chain,
+                    token_address=token_address,
+                    threshold=threshold,
+                    cid=cid_value,
+                    chunk_size=chunk_size,
+                    gate_mode=gate_mode,
+                    progress_callback=on_encrypt_progress,
+                )
+            assert epoch_key is not None and effective_epoch is not None
             return encrypt_file_fee(
                 input_path=video_path,
                 output_path=encrypted_path,
@@ -773,6 +816,7 @@ class EncryptStep(ConditionalStep):
                 kek=epoch_key.raw_key,
                 wrapped_kek_b64=epoch_key.encrypted_aes_key_b64,
                 progress_callback=on_encrypt_progress,
+                gate_mode=gate_mode,
             )
 
         encrypted = await asyncio.to_thread(_run_encrypt)

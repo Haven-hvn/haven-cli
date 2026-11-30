@@ -1460,17 +1460,90 @@ class UploadStep(ConditionalStep):
             chain = normalize_haven_aol_chain(str(configured_chain))
 
         try:
-            from haven_cli.crypto.fee import encrypt_bytes_fee
-
-            raw_epoch = content_gate.get("epoch", 0)
-            encrypted = encrypt_bytes_fee(
-                cid.encode("utf-8"),
-                chain=chain,
-                token_address=token_address,
-                threshold=threshold,
-                cid=cid,
-                epoch=int(str(raw_epoch)),
+            from haven_cli.crypto.fee import (
+                GATE_MODE_PER_CID,
+                GATE_MODE_PER_EPOCH,
+                encrypt_bytes_fee,
             )
+            from haven_cli.crypto.epoch_key_cache import epoch_aes_key_cache
+
+            # Preserve the content gate's mode: mode 1 seals per-CID with
+            # no epoch; mode 3 reuses the epoch bucket (content epoch, or
+            # the wall-clock epoch when the gate carries none).
+            raw_version = content_gate.get("version")
+            try:
+                content_mode = int(raw_version)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                raise RuntimeError(
+                    f"Invalid gate version in content gate: {raw_version!r}"
+                )
+            if content_mode not in (GATE_MODE_PER_CID, GATE_MODE_PER_EPOCH):
+                raise RuntimeError(
+                    f"Unsupported content gate version: {raw_version!r}"
+                )
+            if content_mode == GATE_MODE_PER_CID:
+                encrypted = encrypt_bytes_fee(
+                    cid.encode("utf-8"),
+                    chain=chain,
+                    token_address=token_address,
+                    threshold=threshold,
+                    cid=cid,
+                    gate_mode=content_mode,
+                )
+            else:
+                raw_epoch = content_gate.get("epoch")
+                if raw_epoch is None:
+                    effective_epoch: int | None = None
+                else:
+                    try:
+                        effective_epoch = int(str(raw_epoch))
+                    except (TypeError, ValueError) as exc:
+                        raise RuntimeError(
+                            "Invalid gate epoch in content encryption metadata"
+                        ) from exc
+                if effective_epoch is None:
+                    # No epoch on the gate: mint via the epoch cache so the
+                    # CID layer shares the content epoch's KEK bucket.
+                    from haven_cli.crypto.fee import mint_epoch_kek
+                    from haven_cli.crypto.epoch_key_cache import EpochAesKeyCache
+                    from haven_aol.v3 import current_epoch
+
+                    eff = 0 if threshold == 0 else current_epoch()
+                    from haven_cli.crypto.epoch_key_cache import EpochAesKey
+
+                    def _mint() -> EpochAesKey:
+                        raw, wrapped = mint_epoch_kek(
+                            chain=chain, token_address=token_address,
+                            threshold=threshold, epoch=eff,
+                        )
+                        return EpochAesKey(raw_key=raw, encrypted_aes_key_b64=wrapped)
+
+                    key = EpochAesKeyCache.make_key(
+                        chain=chain, token_address=token_address,
+                        threshold=threshold, epoch=eff,
+                    )
+                    cached = epoch_aes_key_cache.get_or_create(key, _mint)
+                    encrypted = encrypt_bytes_fee(
+                        cid.encode("utf-8"),
+                        chain=chain,
+                        token_address=token_address,
+                        threshold=threshold,
+                        cid=cid,
+                        epoch=eff,
+                        kek=cached.raw_key,
+                        wrapped_kek_b64=cached.encrypted_aes_key_b64,
+                        gate_mode=content_mode,
+                    )
+                else:
+                    encrypted = encrypt_bytes_fee(
+                        cid.encode("utf-8"),
+                        chain=chain,
+                        token_address=token_address,
+                        threshold=threshold,
+                        cid=cid,
+                        epoch=effective_epoch,
+                        gate_mode=content_mode,
+                    )
             logger.info(f"CID encrypted successfully")
             cid_gate = merge_encrypt_result_gate(encrypted["gate"], encrypted["encrypted_key_b64"])
             return {

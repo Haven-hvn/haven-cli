@@ -19,6 +19,8 @@ from .metadata import (
 )
 from .haven_aol_local import derivation_threshold_from_access_condition
 from .fee import (
+    GATE_MODE_PER_CID,
+    GATE_MODE_PER_EPOCH,
     BytesRangeSource,
     FeeEnvelope,
     FileRangeSource,
@@ -27,9 +29,12 @@ from .fee import (
     decrypt_range,
     encrypt_bytes_fee,
     encrypt_file_fee,
+    mint_cid_kek_fee,
     mint_epoch_kek,
     parse_envelope,
+    unwrap_cid_kek,
     unwrap_epoch_kek,
+    unwrap_kek,
 )
 from .gate_key_cache import CachedVetKey, GateKeyCache, gate_key_cache
 from .epoch_key_cache import EpochAesKey, EpochAesKeyCache, epoch_aes_key_cache
@@ -44,6 +49,8 @@ __all__ = [
     "verify_cid_format",
     "derivation_threshold_from_access_condition",
     # FEE (FRC-0120) — the only ciphertext format
+    "GATE_MODE_PER_CID",
+    "GATE_MODE_PER_EPOCH",
     "FeeEnvelope",
     "parse_envelope",
     "encrypt_bytes_fee",
@@ -52,7 +59,10 @@ __all__ = [
     "decrypt_file_fee",
     "decrypt_range",
     "mint_epoch_kek",
+    "mint_cid_kek_fee",
     "unwrap_epoch_kek",
+    "unwrap_cid_kek",
+    "unwrap_kek",
     "FileRangeSource",
     "BytesRangeSource",
     # Key caches
