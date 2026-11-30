@@ -9,8 +9,13 @@ The PipelineManager is responsible for:
 """
 
 import asyncio
+import logging
+import os
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Type
+
+logger = logging.getLogger(__name__)
 
 from haven_cli.pipeline.context import BatchContext, PipelineContext
 from haven_cli.pipeline.events import Event, EventBus, EventType, get_event_bus
@@ -68,6 +73,9 @@ class PipelineManager:
         self._config = config or {}
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._active_pipelines: Dict[str, PipelineContext] = {}
+        # Retrievability sink drain, bound when a step that owns a sink
+        # (UploadStep) is registered. Drained at every pipeline kickoff.
+        self._sink_drain: Optional[Any] = None
     
     @property
     def steps(self) -> List[PipelineStep]:
@@ -91,8 +99,11 @@ class PipelineManager:
             Self for method chaining
         """
         self._steps.append(step)
+        drain = getattr(step, "drain_retrievability_sink", None)
+        if callable(drain):
+            self._sink_drain = drain
         return self
-    
+
     def register_steps(self, *steps: PipelineStep) -> "PipelineManager":
         """Register multiple pipeline steps at once.
         
@@ -122,6 +133,36 @@ class PipelineManager:
         Returns:
             PipelineResult with aggregated step results
         """
+        # Kitchen sink: a new job kicking off drains the retrievability
+        # sink once. A dish that flipped is already persisted, so a
+        # requeued pipeline for it dedup-skips encrypt/upload/cleanup
+        # and runs only sync; a flipped dish for *this* context needs no
+        # requeue -- this run's own ingest will find the dedup proofs.
+        # Requeued runs carry ``_sink_requeue`` so they do not drain
+        # again (which would recurse).
+        if self._sink_drain is not None and not context.options.get(
+                "_sink_requeue"):
+            try:
+                flipped = await self._sink_drain()
+            except Exception as exc:  # sink must never block a real job
+                logger.warning("Retrievability sink drain failed: %s", exc)
+                flipped = []
+            for dish in flipped or []:
+                dish_path = getattr(dish, "video_path", None)
+                if not dish_path or dish_path == context.video_path:
+                    continue
+                if not os.path.exists(dish_path):
+                    logger.warning(
+                        "Sink requeue skipped, source gone: %s", dish_path)
+                    continue
+                logger.info(
+                    "Sink requeue: piece=%s path=%s",
+                    getattr(dish, "piece_cid", "?"), dish_path)
+                await self.process(PipelineContext(
+                    source_path=Path(dish_path),
+                    options={**context.options, "_sink_requeue": True},
+                ))
+
         started_at = datetime.now(timezone.utc)
         step_results: List[StepResult] = []
 

@@ -99,7 +99,16 @@ COMPLETION_PERCENT = 100           # Complete at 100%
 
 
 class _RetrievabilityNotConfirmed(RuntimeError):
-    """Raised when a Filecoin piece never becomes retrievable (item 9)."""
+    """Raised when a Filecoin piece never becomes retrievable (item 9).
+
+    Carries the committed upload ``result`` so the caller can park the
+    upload in the retrievability sink instead of losing the CID/piece
+    that were never persisted on this failure path.
+    """
+
+    def __init__(self, message: str, result: Optional[Dict[str, Any]] = None):
+        super().__init__(message)
+        self.result = result
 
 
 def sweep_stale_upload_jobs(daemon_started_at: datetime) -> int:
@@ -178,6 +187,11 @@ class UploadStep(ConditionalStep):
         super().__init__(config=config)
         self._job_id: Optional[int] = None
         self._start_time: Optional[float] = None
+        from haven_cli.services.retrievability_sink import RetrievabilitySink
+
+        self._sink = RetrievabilitySink(
+            max_iterations=int((config or {}).get("sink_max_iterations", 3) or 3)
+        )
     
     @property
     def name(self) -> str:
@@ -585,12 +599,34 @@ class UploadStep(ConditionalStep):
             )
             
             # Upload to Filecoin (uses _js_call_with_retry internally)
-            upload_result = await self._upload_to_filecoin(
-                video_path,
-                filecoin_config,
-                context.encryption_metadata,
-                on_progress,
-            )
+            try:
+                upload_result = await self._upload_to_filecoin(
+                    video_path,
+                    filecoin_config,
+                    context.encryption_metadata,
+                    on_progress,
+                )
+            except _RetrievabilityNotConfirmed as exc:
+                # Committed but not (yet) retrievable: park it in the
+                # sink instead of losing it. The job is still marked
+                # failed below; the sink re-probes on later kickoffs and
+                # either flips it (persist + requeue) or permanently
+                # fails it after max_iterations definitive misses.
+                if exc.result and exc.result.get("piece_cid"):
+                    from haven_cli.services.retrievability_sink import Dish
+
+                    self._sink.add(Dish(
+                        video_id=context.video_id,
+                        job_id=self._job_id,
+                        video_path=video_path,
+                        root_cid=exc.result.get("root_cid", ""),
+                        piece_cid=exc.result["piece_cid"],
+                        filecoin_data_set_id=exc.result.get(
+                            "filecoin_data_set_id"),
+                        filecoin_uploaded_at=exc.result.get(
+                            "filecoin_uploaded_at"),
+                    ))
+                raise
 
             # Item 12: record which dataset this epoch used, so the next
             # upload in this epoch reuses it and a future epoch rolls over.
@@ -907,6 +943,69 @@ class UploadStep(ConditionalStep):
         data_dir = config.get("data_dir") or self._config.get("data_dir")
         base = Path(str(data_dir)) if data_dir else Path.cwd()
         return ReputationStore(base / "reputation.db")
+
+    async def drain_retrievability_sink(self) -> List[Any]:
+        """One sink iteration; returns dishes that flipped retrievable.
+
+        Called by the pipeline manager when a later job kicks off.
+        Flipped dishes are already persisted (dedup proofs written) and
+        their providers healed, so the manager only has to requeue
+        their pipelines. Never raises: a sink failure must not block
+        the job that triggered the drain.
+        """
+        if len(self._sink) == 0:
+            return []
+        from haven_cli.services.retrievability_sink import (
+            mark_permanently_failed,
+            persist_retrievable_dish,
+        )
+
+        network_mode = self._config.get(
+            "filecoin_network_mode",
+            self._config.get("network_mode", "testnet"),
+        )
+
+        async def probe_status(piece_cid: str):
+            payload = await self._js_call_with_retry(
+                "synapse.getStatus", {"pieceCid": piece_cid},
+                timeout=120.0, max_retries=1)
+            payload = payload or {}
+            if payload.get("retrievable") or payload.get("status") in (
+                    "active", "confirmed"):
+                return True
+            return False
+
+        async def probe_providers(piece_cid: str):
+            return await self._probe_piece_providers(piece_cid, network_mode)
+
+        try:
+            store = self._reputation_store(self._config)
+        except Exception:
+            store = None
+
+        flipped: List[Any] = []
+
+        def _on_retrievable(dish: Any) -> None:
+            if persist_retrievable_dish(dish):
+                flipped.append(dish)
+
+        try:
+            await self._sink.drain_once(
+                probe_status=probe_status,
+                probe_providers=probe_providers,
+                store=store,
+                on_retrievable=_on_retrievable,
+                on_permanent=mark_permanently_failed,
+            )
+        except Exception as exc:  # never block the triggering job
+            logger.warning("Retrievability sink drain failed: %s", exc)
+        finally:
+            if store is not None:
+                try:
+                    store.close()
+                except Exception:
+                    pass
+        return flipped
 
     async def _list_provider_candidates(self, config: Dict[str, Any]) -> List[int]:
         """All registered providers passing preflight (reachable != False)."""
@@ -1252,6 +1351,15 @@ class UploadStep(ConditionalStep):
             foc.catalog_owner or "(unknown)",
         )
 
+        # Committed identity, captured before any retrievability wait so
+        # a not-yet-retrievable verdict can park it in the sink.
+        sink_result: Dict[str, Any] = {
+            "root_cid": foc.ipfs_cid,
+            "piece_cid": foc.piece_cid,
+            "filecoin_data_set_id": foc.data_set_id,
+            "filecoin_uploaded_at": datetime.now(timezone.utc).isoformat(),
+        }
+
         verify_params: Dict[str, Any] = {"pieceCid": foc.piece_cid}
         if foc.catalog_owner:
             verify_params["catalogOwner"] = foc.catalog_owner
@@ -1318,7 +1426,7 @@ class UploadStep(ConditionalStep):
                         f"provider or not-yet-active piece"
                     )
                     logger.error("Storage provider health: %s", msg)
-                    raise _RetrievabilityNotConfirmed(msg)
+                    raise _RetrievabilityNotConfirmed(msg, result=sink_result)
                 else:
                     logger.info("FOC piece retrievability confirmed")
                     retrievability_confirmed = True
@@ -1331,8 +1439,9 @@ class UploadStep(ConditionalStep):
                     "Could not confirm FOC retrieval status: %s; "
                     "failing upload so it is retried next cycle.", e,
                 )
-                raise RuntimeError(
-                    f"Could not confirm FOC retrieval status: {e}"
+                raise _RetrievabilityNotConfirmed(
+                    f"Could not confirm FOC retrieval status: {e}",
+                    result=sink_result,
                 ) from e
 
         # BUG HISTORY: ``STAGE_COMPLETE`` (100%) used to be emitted here, but at
@@ -1570,7 +1679,12 @@ class UploadStep(ConditionalStep):
         """
         error_str = str(error).lower()
         error_type = type(error).__name__.lower()
-        
+
+        # A committed-but-unretrievable piece must not be re-uploaded
+        # in-run: the retrievability sink owns its retries now.
+        if isinstance(error, _RetrievabilityNotConfirmed):
+            return ErrorCategory.PERMANENT
+
         # CRITICAL: Insufficient balance errors are PERMANENT - don't retry
         # These require user action (funding wallet) and retrying wastes time
         balance_error_patterns = [
