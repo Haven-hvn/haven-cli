@@ -86,6 +86,8 @@ def _validate_transport_keypair_consistency() -> None:
         import vetkd_py
     except ImportError:
         return  # Can't validate without vetkd_py; will fail later at use
+    if not hasattr(vetkd_py, "transport_public_key_from_secret"):
+        return  # Namespace dir on sys.path without compiled native extension
 
     secret_bytes = base64.b64decode(secret_b64)
     public_bytes = base64.b64decode(public_b64)
@@ -128,6 +130,11 @@ def _vetkd_unwrap_aes_key(
             "vetkd_py package is required for VetKD transport-key unwrapping. "
             "Install it from the vetkd_py/ directory: pip install ./vetkd_py"
         ) from exc
+    if not hasattr(vetkd_py, "unwrap_and_derive"):
+        raise RuntimeError(
+            "vetkd_py native extension is not built/installed. "
+            "Install it from the vetkd_py/ directory: pip install ./vetkd_py"
+        )
 
     transport_secret_key = _load_transport_secret_key()
     _validate_transport_keypair_consistency()
@@ -169,15 +176,25 @@ def compute_derivation_input_v1(
 ) -> bytes:
     """Compute the v1 (per-CID) derivation input.
 
-    Thin wrapper over :func:`haven_aol.core.compute_derivation_input`
-    (``"accessol:{chain}:{token}:{threshold}:{cid}"`` SHA-256). Kept here
-    so :mod:`haven_cli.crypto.fee` never imports the v1 SDK directly.
+    Format: ``SHA-256("accessol:{chain}:{tokenAddress}:{threshold}:{cid}")``.
+    Validates inputs identically to ``haven_aol.core.compute_derivation_input``
+    without importing the native ``haven_aol_vetkeys`` extension.
     """
-    from haven_aol.core import compute_derivation_input as _core_deriv
+    import hashlib
+    import re
 
-    return _core_deriv(
-        chain=chain, token_address=token_address, threshold=threshold, cid=cid
-    )
+    from haven_aol.v3 import VALID_CHAINS
+
+    if chain not in VALID_CHAINS:
+        raise ValueError(f"Invalid chain: {chain!r}")
+    if not isinstance(token_address, str) or not re.match(r"^0x[0-9a-fA-F]{40}$", token_address):
+        raise ValueError(f"Invalid token address: {token_address!r}")
+    if isinstance(threshold, bool) or not isinstance(threshold, int) or threshold < 0:
+        raise ValueError(f"Threshold must be a non-negative integer, got {threshold!r}")
+    if not isinstance(cid, str) or not cid:
+        raise ValueError("CID must be a non-empty string")
+    preimage = f"accessol:{chain}:{token_address}:{threshold}:{cid}"
+    return hashlib.sha256(preimage.encode("utf-8")).digest()
 
 
 def _get_or_cache_derived_public_key_v1() -> bytes:

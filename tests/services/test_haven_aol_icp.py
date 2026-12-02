@@ -1,5 +1,7 @@
 """Tests for Haven-AOL ICP service configuration."""
 
+from __future__ import annotations
+
 import base64
 
 import pytest
@@ -1300,4 +1302,92 @@ def test_batch_attest_holding_leaf_order_mismatch(monkeypatch, tmp_path) -> None
             threshold=1,
             cid_hashes=submitted,
             evm_address="0x" + "aa" * 20,
+        )
+
+
+def test_request_decryption_key_v4_ok_and_errors(monkeypatch, tmp_path) -> None:
+    """Protocol v4 requestDecryptionKeyV4 signs GateRequestV4 EIP-712 and parses ok/err."""
+    from haven_cli.services.haven_aol_icp import (
+        get_vetkd_public_key_v4_b64,
+        request_decryption_key_v4,
+    )
+
+    pem_path = tmp_path / "id.pem"
+    pem_path.write_text("pem")
+    monkeypatch.setenv("HAVEN_ICP_IDENTITY_PEM_PATH", str(pem_path))
+    monkeypatch.setenv("HAVEN_PRIVATE_KEY", _ATTEST_TEST_PRIVATE_KEY)
+    monkeypatch.setenv(
+        "HAVEN_AOL_EIP712_VERIFYING_CONTRACT",
+        "0x1c7D4B196Cb0C7B01d743Fbc6116a9023097791A",
+    )
+    monkeypatch.setenv(
+        "HAVEN_AOL_TRANSPORT_PUBLIC_KEY_B64",
+        base64.b64encode(b"T" * 48).decode("ascii"),
+    )
+
+    captured_req: dict[str, object] = {}
+    mode = {"result": [{"ok": {"encrypted_key": b"E" * 192, "verification_key": b"V" * 96}}]}
+
+    class FakeIdentity:
+        anonymous = False
+
+        @staticmethod
+        def from_pem(pem: str) -> FakeIdentity:
+            return FakeIdentity()
+
+    class FakeClient:
+        def __init__(self, url: str = "") -> None:
+            self.url = url
+
+    class FakeAgent:
+        def __init__(self, identity: object, client: object) -> None:
+            self.identity = identity
+            self.client = client
+
+    class FakeCanister:
+        def __init__(self, agent: object, canister_id: str, candid_str: str | None = None) -> None:
+            self.candid_str = candid_str
+
+        def getVetKDPublicKeyV4(self, *, verify_certificate: bool = True) -> object:
+            return [b"\xaa" * 96]
+
+        def requestDecryptionKeyV4(self, req: dict, *, verify_certificate: bool = True) -> object:
+            captured_req.update(req)
+            return mode["result"]
+
+    monkeypatch.setattr(
+        haven_aol_icp_module,
+        "_import_icp_core",
+        lambda: (FakeAgent, FakeCanister, FakeClient, FakeIdentity),
+    )
+
+    vk_b64 = get_vetkd_public_key_v4_b64()
+    assert base64.b64decode(vk_b64) == b"\xaa" * 96
+
+    resp = request_decryption_key_v4(
+        chain="BaseMainnet",
+        token_address="0x" + "ab" * 20,
+        threshold=10,
+        epoch=5,
+        market_cap_target=25_000_000,
+        oracle_address="0x" + "11" * 20,
+    )
+    assert resp.encrypted_key == b"E" * 192
+    assert resp.verification_key == b"V" * 96
+    assert captured_req["marketCapTarget"] == 25_000_000
+    assert captured_req["oracleAddress"] == "0x" + "11" * 20
+    assert captured_req["epoch"] == 5
+
+    # MarketCapNotReached error formatting
+    mode["result"] = [
+        {"err": {"MarketCapNotReached": {"target": 25_000_000, "actual": 12_500_000}}}
+    ]
+    with pytest.raises(RuntimeError, match="requestDecryptionKeyV4 failed: MarketCapNotReached"):
+        request_decryption_key_v4(
+            chain="BaseMainnet",
+            token_address="0x" + "ab" * 20,
+            threshold=10,
+            epoch=5,
+            market_cap_target=25_000_000,
+            oracle_address="0x" + "11" * 20,
         )

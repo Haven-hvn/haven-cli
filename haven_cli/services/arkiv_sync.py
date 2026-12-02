@@ -18,6 +18,7 @@ from typing import Any, Dict, Optional, Protocol
 
 from haven_cli.crypto.gate_metadata import (
     GATE_METADATA_VERSION_V3,
+    GATE_METADATA_VERSION_V4,
     gate_metadata_any_to_json,
     is_gate_metadata_any,
 )
@@ -495,7 +496,7 @@ def _build_attributes(context: PipelineContext) -> dict[str, str | int]:
             else:
                 attributes["gate_chain"] = chain_id
             attributes["gate_threshold"] = int(gate.get("threshold", "1"))
-            if gate.get("version") == GATE_METADATA_VERSION_V3:
+            if gate.get("version") in (GATE_METADATA_VERSION_V3, GATE_METADATA_VERSION_V4):
                 attributes["gate_epoch"] = int(gate["epoch"])
 
     # ── Ciphertext locator + dedup key ──

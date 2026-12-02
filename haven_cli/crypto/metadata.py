@@ -1,4 +1,4 @@
-"""Encryption metadata handling for Haven-AOL gates (v1/v3 content gates)."""
+"""Encryption metadata resolution for Haven-AOL content gates (v1/v3/v4)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from haven_cli.pipeline.context import EncryptionMetadata
 
 try:
     from haven_cli.database.connection import get_db_session
+
     HAS_DATABASE = True
 except ImportError:
     HAS_DATABASE = False
@@ -21,33 +22,44 @@ logger = logging.getLogger(__name__)
 
 
 async def load_encryption_metadata(file_path: Path) -> Optional[EncryptionMetadata]:
-    """Load gate v1 metadata from a ``.encmeta`` sidecar next to the encrypted file."""
-    metadata_path = file_path.with_suffix(file_path.suffix + ".encmeta")
+    """Load gate metadata (v1/v3/v4) from a ``.encmeta`` sidecar next to *file_path*."""
+    candidates = [file_path.with_suffix(file_path.suffix + ".encmeta")]
+    if file_path.suffix == ".encmeta":
+        candidates.insert(0, file_path)
 
-    if metadata_path.exists():
-        try:
-            data = json.loads(metadata_path.read_text())
-            gate = parse_gate_metadata(data)
-            if gate:
-                return EncryptionMetadata(gate=gate)
-        except (json.JSONDecodeError, KeyError, TypeError) as e:
-            logger.warning(f"Failed to parse sidecar metadata from {metadata_path}: {e}")
+    for metadata_path in candidates:
+        if metadata_path.exists():
+            try:
+                data = json.loads(metadata_path.read_text())
+                gate = parse_gate_metadata(data)
+                if gate:
+                    return EncryptionMetadata(gate=gate)
+            except (json.JSONDecodeError, KeyError, TypeError) as e:
+                logger.warning(f"Failed to parse sidecar metadata from {metadata_path}: {e}")
 
     return None
 
 
 async def load_encryption_metadata_by_cid(cid: str) -> Optional[EncryptionMetadata]:
-    """Load gate v1 metadata from the database by Filecoin CID."""
-    if not HAS_DATABASE or get_db_session is None:
-        logger.debug("Database not available, skipping CID lookup")
+    """Load gate metadata from the local database by root CID, piece CID, or Arkiv key."""
+    if not cid or not HAS_DATABASE or get_db_session is None:
+        logger.debug("Database not available or empty CID, skipping lookup")
         return None
 
     try:
         with get_db_session() as session:
+            from haven_cli.database.models import Video
             from haven_cli.database.repositories import VideoRepository
 
             video_repo = VideoRepository(session)
             video = video_repo.get_by_cid(cid)
+            if video is None:
+                video = (
+                    session.query(Video)
+                    .filter((Video.piece_cid == cid) | (Video.arkiv_entity_key == cid))
+                    .order_by(Video.created_at.desc())
+                    .first()
+                )
 
             if video and video.encryption_metadata:
                 try:
@@ -56,9 +68,9 @@ async def load_encryption_metadata_by_cid(cid: str) -> Optional[EncryptionMetada
                     if gate:
                         return EncryptionMetadata(gate=gate)
                 except (json.JSONDecodeError, KeyError, TypeError) as e:
-                    logger.warning(f"Failed to parse database metadata for CID {cid}: {e}")
+                    logger.warning(f"Failed to parse database metadata for {cid}: {e}")
     except Exception as e:
-        logger.warning(f"Failed to query database for CID {cid}: {e}")
+        logger.warning(f"Failed to query database for {cid}: {e}")
 
     return None
 
@@ -75,7 +87,7 @@ async def save_encryption_metadata(
 
 
 def verify_cid_format(cid: str) -> bool:
-    """Verify that a string is a valid CID format."""
+    """Verify that a string is a valid CID or Filecoin PieceCIDv2 format."""
     if not cid or not isinstance(cid, str):
         return False
 
@@ -131,11 +143,7 @@ async def find_encryption_metadata(
 
 
 def _gate_from_arkiv_payload(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Extract the content gate (v1 or v3) from a 2.0 entity payload.
-
-    2.0 payloads carry the gate under ``gate`` (``cid_gate`` is the
-    CID-layer gate, only needed to decrypt the locator itself).
-    """
+    """Extract the content gate (v1, v3, or v4) from an ARKIV_FORMAT 2.0 entity payload."""
     gate_raw = payload.get("gate")
     if not gate_raw:
         return None
@@ -164,12 +172,7 @@ def arkiv_query(
     limit: int = 10,
     select: Optional[Dict[str, bool]] = None,
 ) -> list[Dict[str, Any]]:
-    """Run an ``arkiv_query`` JSON-RPC call and return the result rows.
-
-    Talks to the node directly because the bundled ``arkiv`` SDK still
-    speaks the pre-Rabdi query dialect (``includeData``), which Rabdi
-    rejects.
-    """
+    """Run an ``arkiv_query`` JSON-RPC call and return the result rows."""
     import requests
 
     if select is None:
@@ -241,8 +244,10 @@ def arkiv_row_payload(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 async def load_encryption_metadata_from_arkiv_entity(
     entity_key: str,
     rpc_url: str,
-    private_key: str,
+    private_key: str = "",
 ) -> Optional[EncryptionMetadata]:
+    """Load content gate metadata from an Arkiv entity by key (public read RPC)."""
+    _ = private_key
     try:
         row = arkiv_get_entity(rpc_url, entity_key)
         if row is None:
@@ -268,18 +273,14 @@ async def load_encryption_metadata_from_arkiv_entity(
 async def load_encryption_metadata_from_arkiv_query(
     sha256_ct: str,
     rpc_url: str,
-    private_key: str,
+    private_key: str = "",
 ) -> Optional[EncryptionMetadata]:
-    """Find a gated entity by locator hash and return its content gate.
-
-    Queries ``sha256_ct`` (near-unique) and picks the first hit whose
-    payload parses to a valid v1/v3 gate — gate presence is decided
-    client-side since 2.0 carries no ``is_encrypted`` flag.
-    """
+    """Find a gated entity by locator hash (``sha256_ct``) and return its content gate."""
+    _ = private_key
     try:
         rows = arkiv_query(rpc_url, f"sha256_ct = str('{sha256_ct}')", limit=5)
         if not rows:
-            logger.warning(f"No entities found for locator hash {sha256_ct}")
+            logger.debug(f"No entities found for locator hash {sha256_ct}")
             return None
 
         for row in rows:
@@ -297,3 +298,28 @@ async def load_encryption_metadata_from_arkiv_query(
     except Exception as e:
         logger.warning(f"Failed to query Arkiv for locator hash {sha256_ct}: {e}")
         return None
+
+
+async def load_encryption_metadata_from_arkiv_piece(
+    piece_cid: str,
+    rpc_url: str,
+    limit: int = 50,
+) -> Optional[EncryptionMetadata]:
+    """Scan recent gated Arkiv entities for one whose payload ``piece`` matches *piece_cid*."""
+    target = piece_cid.strip()
+    if not target:
+        return None
+    try:
+        rows = arkiv_query(rpc_url, "gate_type >= i32(1)", limit=limit)
+        for row in rows:
+            payload = arkiv_row_payload(row)
+            if not payload:
+                continue
+            if str(payload.get("piece") or "").strip() != target:
+                continue
+            gate = _gate_from_arkiv_payload(payload)
+            if gate:
+                return EncryptionMetadata(gate=gate)
+    except Exception as e:
+        logger.debug(f"Failed to scan Arkiv entities for piece {piece_cid}: {e}")
+    return None

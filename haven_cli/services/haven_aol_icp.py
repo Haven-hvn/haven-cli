@@ -69,10 +69,18 @@ type BatchGateRequestV3 = record {
   evmAddress : text; transportPublicKey : blob; nonce : nat; signature : blob;
   eip712ChainId : nat; eip712VerifyingContract : text;
 };
+type GateRequestV4 = record {
+  chain : Chain; tokenAddress : text; threshold : nat; epoch : nat;
+  marketCapTarget : nat; oracleAddress : text; evmAddress : text;
+  transportPublicKey : blob; nonce : nat; signature : blob;
+  eip712ChainId : nat; eip712VerifyingContract : text;
+};
 type GateError = variant {
   InsufficientBalance : record { required : nat; actual : nat };
   InvalidAddress : text; InvalidThreshold; EvmRpcError : text; VetKDError : text;
   InvalidSignature : text; NonceAlreadyUsed; BatchTooLarge : nat; InvalidEpoch;
+  MarketCapNotReached : record { required : nat; actual : nat };
+  InvalidOracle : text;
 };
 type GateResult = variant { ok : record { encrypted_key : blob; verification_key : blob }; err : GateError; };
 type BatchGateResult = variant { ok : record { encrypted_key : blob; verification_key : blob }; err : GateError; };
@@ -111,10 +119,12 @@ service : {
   requestDecryptionKey : (GateRequest) -> (GateResult);
   requestDecryptionKeyV3 : (GateRequestV3) -> (GateResult);
   batchRequestDecryptionKeyV3 : (BatchGateRequestV3) -> (BatchGateResult);
+  requestDecryptionKeyV4 : (GateRequestV4) -> (GateResult);
   getCurrentEpoch : () -> (nat) query;
   evictExpiredApprovals : (nat) -> (nat);
   getVetKDPublicKey : () -> (blob) query;
   getVetKDPublicKeyV3 : () -> (blob) query;
+  getVetKDPublicKeyV4 : () -> (blob) query;
   attestHolding : (AttestRequest) -> (AttestResult);
   batchAttestHolding : (MerkleAttestRequest) -> (MerkleAttestResult);
   getAttestationPublicKey : () -> (blob) query;
@@ -927,6 +937,147 @@ def batch_request_decryption_key_v3(
     )
     response = _retry_on_transport_error(_call, context="batchRequestDecryptionKeyV3")
     return _parse_v3_gate_result(response, context="batchRequestDecryptionKeyV3")
+
+
+def get_vetkd_public_key_v4_b64() -> str:
+    """Fetch the v4 VetKD derived public key (context ``accessol_v4``) as base64."""
+    canister = _new_v3_canister()
+    verify = _icp_verify_certificate()
+
+    def _call():
+        return canister.getVetKDPublicKeyV4(verify_certificate=verify)
+
+    response = _retry_on_transport_error(_call, context="getVetKDPublicKeyV4")
+    key_raw = _first_return_slot(response, context="getVetKDPublicKeyV4")
+    key_bytes = candid_blob_to_bytes(key_raw, context="getVetKDPublicKeyV4")
+    return base64.b64encode(key_bytes).decode("ascii")
+
+
+def _sign_gate_request_v4_typed_data(
+    *,
+    private_key: str,
+    transport_public_key: bytes,
+    epoch: int,
+    market_cap_target: int,
+    nonce: int,
+    chain_id: int,
+    verifying_contract: str,
+) -> tuple[str, bytes]:
+    """Sign the v4 EIP-712 typed data and return ``(evm_address, signature_bytes)``."""
+    try:
+        from eth_account import Account
+        from eth_account.messages import encode_typed_data
+    except ImportError as exc:
+        raise RuntimeError(
+            "eth-account is required for EIP-712 v4 signing. Install haven-cli[blockchain]."
+        ) from exc
+
+    from haven_aol.v4 import build_eip712_gate_request_v4_typed_data
+
+    normalized_key = private_key.strip()
+    if not normalized_key.startswith("0x"):
+        normalized_key = f"0x{normalized_key}"
+    signer = Account.from_key(normalized_key)
+
+    typed_data = build_eip712_gate_request_v4_typed_data(
+        evm_address=signer.address,
+        transport_public_key=bytes(transport_public_key),
+        epoch=epoch,
+        market_cap_target=market_cap_target,
+        nonce=nonce,
+        eip712_chain_id=chain_id,
+        eip712_verifying_contract=verifying_contract,
+    )
+    signable_message = encode_typed_data(full_message=typed_data)
+    signed = Account.sign_message(signable_message, normalized_key)
+    if len(signed.signature) != 65:
+        raise RuntimeError(
+            f"EIP-712 v4 signature must be 65 bytes (got {len(signed.signature)})"
+        )
+    return signer.address, bytes(signed.signature)
+
+
+def request_decryption_key_v4(
+    *,
+    chain: str,
+    token_address: str,
+    threshold: int,
+    epoch: int,
+    market_cap_target: int,
+    oracle_address: str,
+) -> DecryptionKeyResponse:
+    """Request a v4 market-cap-gated VetKey from ``requestDecryptionKeyV4``."""
+    if threshold < 0:
+        raise ValueError(
+            "Gate threshold must be >= 0 (Haven-AOL canister rejects negative values)"
+        )
+    if epoch < 0:
+        raise ValueError("Gate epoch must be >= 0")
+    if market_cap_target < 0:
+        raise ValueError("Gate marketCapTarget must be >= 0")
+    if not oracle_address or not isinstance(oracle_address, str):
+        raise ValueError("Gate oracleAddress is required")
+
+    effective_epoch = 0 if threshold == 0 else epoch
+
+    evm_private_key = os.environ.get("HAVEN_PRIVATE_KEY", "").strip()
+    if not evm_private_key:
+        raise RuntimeError("HAVEN_PRIVATE_KEY is required for GateRequestV4 signing")
+    eip712_chain_id = int(os.environ.get("HAVEN_AOL_EIP712_CHAIN_ID", "1"))
+    eip712_verifying_contract = os.environ.get(
+        "HAVEN_AOL_EIP712_VERIFYING_CONTRACT", ""
+    ).strip()
+    if not eip712_verifying_contract:
+        raise RuntimeError("HAVEN_AOL_EIP712_VERIFYING_CONTRACT is required")
+    transport_public_key_b64 = os.environ.get(
+        "HAVEN_AOL_TRANSPORT_PUBLIC_KEY_B64", ""
+    ).strip()
+    if not transport_public_key_b64:
+        raise RuntimeError("HAVEN_AOL_TRANSPORT_PUBLIC_KEY_B64 is required")
+    transport_public_key = base64.b64decode(transport_public_key_b64)
+
+    nonce = (int(time.time_ns()) << 64) | int.from_bytes(secrets.token_bytes(8), "big")
+    evm_address, signature_bytes = _sign_gate_request_v4_typed_data(
+        private_key=evm_private_key,
+        transport_public_key=transport_public_key,
+        epoch=effective_epoch,
+        market_cap_target=market_cap_target,
+        nonce=nonce,
+        chain_id=eip712_chain_id,
+        verifying_contract=eip712_verifying_contract,
+    )
+
+    request_record = {
+        "chain": {chain: None},
+        "tokenAddress": token_address,
+        "threshold": threshold,
+        "epoch": effective_epoch,
+        "marketCapTarget": market_cap_target,
+        "oracleAddress": oracle_address,
+        "evmAddress": evm_address,
+        "transportPublicKey": transport_public_key,
+        "nonce": nonce,
+        "signature": signature_bytes,
+        "eip712ChainId": eip712_chain_id,
+        "eip712VerifyingContract": eip712_verifying_contract,
+    }
+
+    canister = _new_v3_canister()
+    verify = _icp_verify_certificate()
+
+    def _call():
+        return canister.requestDecryptionKeyV4(request_record, verify_certificate=verify)
+
+    logger.info(
+        "requestDecryptionKeyV4: chain=%s token=%s threshold=%d epoch=%d target=%d",
+        chain,
+        token_address,
+        threshold,
+        effective_epoch,
+        market_cap_target,
+    )
+    response = _retry_on_transport_error(_call, context="requestDecryptionKeyV4")
+    return _parse_v3_gate_result(response, context="requestDecryptionKeyV4")
 
 
 def get_current_epoch() -> int:

@@ -329,6 +329,232 @@ class TestDecryptFileCommand:
         assert gate["threshold"] == 1
         assert gate["epoch"] == 0
 
+    @pytest.mark.asyncio
+    async def test_decrypt_file_passes_v4_gate_to_fee(self, tmp_path, monkeypatch):
+        """v4 market-cap gate metadata is normalized and handed to the FEE decryptor."""
+        monkeypatch.setenv("HAVEN_ICP_IDENTITY_PEM_PATH", "/tmp/fake-id.pem")
+        encrypted_path = tmp_path / "encrypted.v4.fee"
+        encrypted_path.write_bytes(b"cipher")
+        output_path = tmp_path / "decrypted.bin"
+
+        from haven_cli.crypto.gate_metadata import build_gate_metadata_v4
+
+        metadata = EncryptionMetadata(
+            ciphertext=str(encrypted_path),
+            gate=build_gate_metadata_v4(
+                cid="QmDecryptV4",
+                chain="BaseMainnet",
+                token_address="0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+                threshold=50,
+                epoch=4,
+                market_cap_target=25_000_000,
+                oracle_address="0x1111111111111111111111111111111111111111",
+                encrypted_aes_key_b64="d3JhcHBlZHY0",
+            ),
+        )
+
+        captured: dict[str, object] = {}
+
+        def fake_decrypt(**kwargs: object) -> None:
+            captured["metadata"] = kwargs["metadata"]
+
+        with patch(
+            "haven_cli.cli.download.load_encryption_metadata_by_cid",
+            new=AsyncMock(return_value=metadata),
+        ), patch(
+            "haven_cli.cli.download.decrypt_file_fee",
+            side_effect=fake_decrypt,
+        ):
+            await _decrypt_file(
+                input_path=encrypted_path,
+                output_path=output_path,
+                cid="QmDecryptV4",
+            )
+
+        gate = captured["metadata"]
+        assert gate["version"] == 4
+        assert gate["chain"] == "BaseMainnet"
+        assert gate["threshold"] == 50
+        assert gate["epoch"] == 4
+        assert gate["marketCapTarget"] == 25_000_000
+        assert gate["oracleAddress"] == "0x1111111111111111111111111111111111111111"
+
+    @pytest.mark.asyncio
+    async def test_decrypt_file_arkiv_entity_without_private_key(self, tmp_path, monkeypatch):
+        """Arkiv entity lookup is read-only and works even when HAVEN_PRIVATE_KEY is unset."""
+        monkeypatch.setenv("HAVEN_ICP_IDENTITY_PEM_PATH", "/tmp/fake-id.pem")
+        monkeypatch.delenv("HAVEN_PRIVATE_KEY", raising=False)
+        encrypted_path = tmp_path / "encrypted.fee"
+        encrypted_path.write_bytes(b"cipher")
+        output_path = tmp_path / "decrypted.bin"
+
+        from haven_cli.crypto.gate_metadata import build_gate_metadata_v3
+
+        metadata = EncryptionMetadata(
+            gate=build_gate_metadata_v3(
+                cid="QmEntityCid",
+                chain="EthMainnet",
+                token_address="0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+                threshold=1,
+                epoch=2,
+                encrypted_aes_key_b64="d3JhcHBlZA==",
+            ),
+        )
+
+        mock_entity_loader = AsyncMock(return_value=metadata)
+        with patch(
+            "haven_cli.cli.download.load_encryption_metadata_by_cid",
+            new=AsyncMock(return_value=None),
+        ), patch(
+            "haven_cli.cli.download.load_encryption_metadata",
+            new=AsyncMock(return_value=None),
+        ), patch(
+            "haven_cli.cli.download.load_encryption_metadata_from_arkiv_entity",
+            new=mock_entity_loader,
+        ), patch(
+            "haven_cli.cli.download.decrypt_file_fee",
+        ) as mock_decrypt:
+            await _decrypt_file(
+                input_path=encrypted_path,
+                output_path=output_path,
+                cid="",
+                entity_key="0xabc123",
+                arkiv_rpc_url="https://rpc.rabdi.db-chain.testnet.arkiv.network",
+            )
+
+        mock_entity_loader.assert_awaited_once()
+        mock_decrypt.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_decrypt_file_arkiv_query_and_piece_fallback(self, tmp_path, monkeypatch):
+        """Automatic Arkiv sha256_ct and PieceCID fallback resolves metadata."""
+        monkeypatch.setenv("HAVEN_ICP_IDENTITY_PEM_PATH", "/tmp/fake-id.pem")
+        encrypted_path = tmp_path / "piece.car"
+        encrypted_path.write_bytes(b"cipher")
+        output_path = tmp_path / "decrypted.bin"
+        piece_cid = "bafkzcibe2hzbcd4t6clvsb3mfrezyxl75gl3gzcsqi42dd27gktq4nk75rr62ciuaq"
+
+        from haven_cli.crypto.gate_metadata import build_gate_metadata
+
+        metadata = EncryptionMetadata(
+            gate=build_gate_metadata(
+                cid="bafkreiemazil222k4kmfbkoheoet4h3rqfj2vqwpkun47g5bh5tqmy2ekm",
+                chain="EthMainnet",
+                token_address="0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+                threshold="1",
+                encrypted_aes_key_b64="d3JhcHBlZA==",
+            ),
+        )
+
+        mock_query = AsyncMock(return_value=None)
+        mock_piece = AsyncMock(return_value=metadata)
+        with patch(
+            "haven_cli.cli.download.load_encryption_metadata_by_cid",
+            new=AsyncMock(return_value=None),
+        ), patch(
+            "haven_cli.cli.download.load_encryption_metadata",
+            new=AsyncMock(return_value=None),
+        ), patch(
+            "haven_cli.cli.download.load_encryption_metadata_from_arkiv_query",
+            new=mock_query,
+        ), patch(
+            "haven_cli.cli.download.load_encryption_metadata_from_arkiv_piece",
+            new=mock_piece,
+        ), patch(
+            "haven_cli.cli.download.decrypt_file_fee",
+        ) as mock_decrypt:
+            await _decrypt_file(
+                input_path=encrypted_path,
+                output_path=output_path,
+                cid=piece_cid,
+                arkiv_rpc_url="https://rpc.rabdi.db-chain.testnet.arkiv.network",
+            )
+
+        mock_query.assert_awaited_once()
+        mock_piece.assert_awaited_once_with(
+            piece_cid=piece_cid,
+            rpc_url="https://rpc.rabdi.db-chain.testnet.arkiv.network",
+        )
+        mock_decrypt.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_decrypt_file_car_wrapped_range_decryption(self, tmp_path, monkeypatch):
+        """Range decryption (--offset / --length) unwraps CARv1 archives before seeking."""
+        import base64
+        import hashlib
+        import cbor2
+        import haven_cli.crypto.fee as fee_mod
+        from haven_cli.crypto.fee import encrypt_bytes_fee
+
+        monkeypatch.setenv("HAVEN_ICP_IDENTITY_PEM_PATH", "/tmp/fake-id.pem")
+        monkeypatch.setattr(
+            fee_mod, "_ibe_encrypt_aes_key_v3", lambda k, d: b"FAKE3|" + k
+        )
+        monkeypatch.setattr(
+            fee_mod,
+            "_unwrap_aes_key_v3",
+            lambda **kw: base64.b64decode(kw["encrypted_aes_key_b64"])[6:],
+        )
+
+        plaintext = b"0123456789ABCDEF" * 600  # 9600 bytes (> 2 chunks of 4096)
+        enc_res = encrypt_bytes_fee(
+            plaintext,
+            chain="EthMainnet",
+            token_address="0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+            threshold=1,
+            cid="bafkreiemazil222k4kmfbkoheoet4h3rqfj2vqwpkun47g5bh5tqmy2ekm",
+            chunk_size=4096,
+            epoch=2,
+        )
+        fee_blob = enc_res["ciphertext_bytes"]
+
+        # Wrap FEE blob in a single-block raw CARv1
+        def uvarint(n: int) -> bytes:
+            out = bytearray()
+            while n >= 0x80:
+                out.append((n & 0x7F) | 0x80)
+                n >>= 7
+            out.append(n)
+            return bytes(out)
+
+        cid_bytes = bytes([0x01, 0x55, 0x12, 0x20]) + hashlib.sha256(fee_blob).digest()
+        hdr = cbor2.dumps({"version": 1, "roots": [cbor2.CBORTag(42, b"\x00" + cid_bytes)]})
+        car_blob = uvarint(len(hdr)) + hdr + uvarint(len(cid_bytes) + len(fee_blob)) + cid_bytes + fee_blob
+
+        car_file = tmp_path / "range_test.car"
+        car_file.write_bytes(car_blob)
+        meta_file = tmp_path / "gate.json"
+        meta_file.write_text(json.dumps(enc_res["gate"]))
+        out_slice = tmp_path / "slice.bin"
+
+        await _decrypt_file(
+            input_path=car_file,
+            output_path=out_slice,
+            cid="",
+            metadata_file=meta_file,
+            range_offset=4000,
+            range_length=300,
+        )
+        assert out_slice.read_bytes() == plaintext[4000:4300]
+
+    def test_inspect_command_json(self, tmp_path):
+        """haven download inspect keylessly parses FEE headers as JSON."""
+        fixture_blob = (
+            Path(__file__).parent.parent
+            / "crypto"
+            / "fixtures"
+            / "fee-vectors"
+            / "multi-recipient-go"
+            / "blob.bin"
+        )
+        result = runner.invoke(app, ["inspect", str(fixture_blob), "--json"])
+        assert result.exit_code == 0, result.output
+        parsed = json.loads(result.output)
+        assert parsed["cose_tag"] == 96
+        assert parsed["alg"] == -65793
+        assert len(parsed["a256kw_recipients"]) == 1
+        assert len(parsed["ecdh_x25519_recipients"]) == 1
+
 
 
 class TestPrintStatusTable:

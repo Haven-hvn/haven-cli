@@ -30,6 +30,12 @@ import pytest
 
 import vetkd_py
 
+if not hasattr(vetkd_py, "generate_transport_secret_key"):
+    pytest.skip(
+        "vetkd_py native extension not compiled in this environment",
+        allow_module_level=True,
+    )
+
 from haven_cli.services.haven_aol_icp import candid_blob_to_bytes, candid_return_item_to_value
 
 # ---------------------------------------------------------------------------
