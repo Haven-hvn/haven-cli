@@ -94,7 +94,10 @@ ALG_STREAM = -65793
 ALG_A256KW = -5
 ALG_ECDH_ES_A256KW = -31
 TYP_FEE = "application/vnd.filecoin-encryption+cose"
-DEFAULT_CHUNK_SIZE = 262_144
+# 260,080: 4 STREAM chunks per foc fr32 block (stride 260,096 * 4 = 1,040,384).
+# FRC-0120 allows any chunk size within [MIN, MAX]; Haven aligns to the
+# retrieval layer so extent fetches cover whole chunks (tag overhead ~0.006%).
+DEFAULT_CHUNK_SIZE = 260_080
 MIN_CHUNK_SIZE = 4_096
 MAX_CHUNK_SIZE = 16_777_216
 TAG_LEN = 16
