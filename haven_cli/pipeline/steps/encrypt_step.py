@@ -651,6 +651,21 @@ class EncryptStep(ConditionalStep):
         if not os.path.exists(video_path):
             raise FileNotFoundError(f"Video file not found: {video_path}")
 
+        # Progressive playback requires the container index (MP4/MOV
+        # `moov`) ahead of the media data: with `moov` at the tail the
+        # player must fetch the whole encrypted piece before frame one.
+        # Losslessly remux to faststart before hashing/encryption so the
+        # uploaded plaintext is the streamable file. A temp remux is
+        # removed once encryption has consumed it.
+        from haven_cli.media.faststart import prepare_for_streaming
+
+        streaming_path = await asyncio.to_thread(prepare_for_streaming, video_path)
+        if streaming_path != video_path:
+            context.options["_faststart_temp_path"] = streaming_path
+            video_path = streaming_path
+            self._progress_file_size = os.path.getsize(video_path)
+            file_size = self._progress_file_size
+
         gate_condition = access_conditions[0] if access_conditions else {}
         token_address = str(gate_condition.get("contractAddress", "")).strip()
         if not token_address:
@@ -819,7 +834,13 @@ class EncryptStep(ConditionalStep):
                 gate_mode=gate_mode,
             )
 
-        encrypted = await asyncio.to_thread(_run_encrypt)
+        try:
+            encrypted = await asyncio.to_thread(_run_encrypt)
+        finally:
+            if "_faststart_temp_path" in context.options:
+                await asyncio.to_thread(
+                    lambda: os.path.exists(streaming_path) and os.unlink(streaming_path)
+                )
         for fut in progress_futures:
             await asyncio.wrap_future(fut)
         progress_futures.clear()
