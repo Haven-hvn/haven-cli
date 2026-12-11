@@ -905,7 +905,12 @@ class TestHighReplicationTopUp:
 
         config["synapse_upload_batches"] = 1  # single-call shape under test
         with patch.object(step, "_js_call_with_retry", AsyncMock(side_effect=fake_js)):
-            await step._upload_to_filecoin(str(video_file), config, None, on_progress)
+            result = await step._upload_to_filecoin(str(video_file), config, None, on_progress)
+
+        # Surfacing: initial failures surface in the result even though
+        # the top-up round itself had no failures (not degraded).
+        assert result["failed_providers"] == ["2", "3"]
+        assert result["replication_degraded"] is False
 
         store = ReputationStore(db)
         try:
@@ -918,6 +923,114 @@ class TestHighReplicationTopUp:
             assert not store.is_quarantined(1)
         finally:
             store.close()
+
+    @pytest.mark.asyncio
+    async def test_failed_providers_surface_initial_then_topup(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Distinct initial + top-up failures both surface, initial first.
+
+        The registry holds only providers 1 (initial committer) and 4
+        (the sole top-up candidate, which never commits), so the top-up
+        failure is deterministic. The degraded warning must carry the
+        same combined list (initial "2" then top-up 4).
+        """
+        step = UploadStep(config={"network_mode": "testnet"})
+        video_file = tmp_path / "test.mp4"
+        video_file.write_bytes(b"test video content")
+
+        async def fake_js(
+            method: str, params: dict | None = None, **kwargs: object,
+        ) -> dict | None:
+            if method == "synapse.connect":
+                return None
+            if method == "synapse.listProviders":
+                return {"providers": [
+                    {"providerId": "1", "reachable": True},
+                    {"providerId": "4", "reachable": True},
+                ]}
+            if method == "synapse.upload":
+                if params.get("onProgress"):
+                    return {**FOC_UPLOAD_RESULT, "copies": [
+                        {"providerId": "1", "dataSetId": "42", "rangeCapable": True}],
+                        "failedProviders": ["2"]}
+                return {**FOC_UPLOAD_RESULT, "copies": []}
+            if method == "synapse.verifyPieceRetrieval":
+                return {"retrievable": True}
+            raise AssertionError(f"unexpected method {method}")
+
+        config = {
+            "data_set_id": 1, "wait_for_deal": False,
+            "synapse_copies": 2, "synapse_min_copies": 1,
+            "synapse_provider_ids": [], "synapse_exclude_provider_ids": [],
+            "reputation_db_path": str(tmp_path / "reputation.db"),
+        }
+
+        async def on_progress(
+            stage: str, percent: float, bytes_uploaded: int = 0,
+            total_bytes: int = 0,
+        ) -> None:
+            return None
+
+        with patch.object(step, "_js_call_with_retry", AsyncMock(side_effect=fake_js)):
+            result = await step._upload_to_filecoin(
+                str(video_file), config, None, on_progress)
+
+        assert result["failed_providers"] == ["2", "4"]
+        assert result["replication_degraded"] is True
+        assert "Replication degraded:" in caplog.text
+        assert "failedProviders=['2', 4]" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_failed_providers_overlap_initial_and_topup_deduped(
+        self, tmp_path: Path,
+    ) -> None:
+        """Same provider in both rounds surfaces once (str/int forms).
+
+        Initial round reports provider 4 as the string "4"; the top-up
+        round reports its failures as ints (4). The combined list must
+        contain one entry, not ["4", 4].
+
+        _record_failed_providers is stubbed out: recording the initial
+        failure would push provider 4 toward quarantine before it could
+        collect two top-up strikes, masking the overlap. This test
+        isolates surfacing/dedup at the merged site.
+        """
+        from haven_cli.services.reputation import ReputationStore
+
+        step = UploadStep(config={"network_mode": "testnet"})
+        store = ReputationStore(tmp_path / "reputation.db")
+
+        async def fake_js(
+            method: str, params: dict | None = None, **kwargs: object,
+        ) -> dict | None:
+            assert method == "synapse.upload"
+            return {"copies": []}
+
+        initial_result = {
+            **FOC_UPLOAD_RESULT,
+            "copies": [
+                {"providerId": "1", "dataSetId": "42", "rangeCapable": True}],
+            "failedProviders": ["4"],
+        }
+        try:
+            with patch.object(
+                    step, "_record_failed_providers",
+                    AsyncMock(return_value=None)), patch.object(
+                    step, "_probe_piece_providers",
+                    AsyncMock(return_value={})), patch.object(
+                    step, "_js_call_with_retry",
+                    AsyncMock(side_effect=fake_js)):
+                merged = await step._top_up_to_target(
+                    result=initial_result, file_to_upload="test.mp4",
+                    upload_metadata={}, target_copies=2, min_copies=1,
+                    candidates=[1, 4], exclude_ids=set(), store=store)
+        finally:
+            store.close()
+
+        assert merged["failedProviders"] == ["4"]
+        assert isinstance(merged["failedProviders"][0], str)
+        assert merged["degraded"] is True
 
     @pytest.mark.asyncio
     async def test_upload_failure_records_tried_providers(self, tmp_path):

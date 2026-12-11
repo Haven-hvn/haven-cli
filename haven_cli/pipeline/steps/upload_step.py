@@ -1183,12 +1183,26 @@ class UploadStep(ConditionalStep):
         merged["copies"] = replication.copies
         merged["copyCount"] = len(replication.copies)
         merged.update(replication.as_dict())
+        # Surface BOTH rounds' failures: as_dict()'s failedProviders
+        # carries top-up failures only and would otherwise overwrite
+        # (erase) the initial round's. Dedup by str form so a provider
+        # reported as "4" initially and 4 in top-up is one entry,
+        # keeping the initial element's original representation.
+        combined_failed_providers: list[Any] = []
+        seen_failed: set[str] = set()
+        for pid in [*initial_failed, *replication.failed_providers]:
+            key = str(pid)
+            if key in seen_failed:
+                continue
+            seen_failed.add(key)
+            combined_failed_providers.append(pid)
+        merged["failedProviders"] = combined_failed_providers
         if replication.degraded:
             logger.warning(
                 "Replication degraded: %s/%s range-capable copies "
                 "(failedProviders=%s)",
                 replication.range_capable_copy_count, target_copies,
-                replication.failed_providers)
+                combined_failed_providers)
         return merged
 
     async def _upload_to_filecoin(
