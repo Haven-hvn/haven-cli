@@ -11,6 +11,7 @@ Transport errors are "unknown" and never consume an iteration.
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -463,3 +464,109 @@ async def test_persistence_age_cap_sweeps_at_load(
         probe_status=probe_unknown, on_permanent=on_permanent)
     assert outcomes[0]["outcome"] == "unknown"
     assert permanent == []
+
+
+@pytest.mark.asyncio
+async def test_flip_outcome_and_log_carry_age_attempts_and_probe_source(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def true_probe(_piece: str) -> bool:
+        return True
+
+    # Tick flip (probe-only budget): age from durable created_at.
+    tick_path = tmp_path / "tick_sink.db"
+    tick_sink = RetrievabilitySink(store_path=tick_path)
+    tick_sink.add(_dish(piece_cid="bafkzcibtick"))
+    conn = sqlite3.connect(str(tick_path))
+    try:
+        conn.execute(
+            "UPDATE retrievability_dishes SET created_at = ?"
+            " WHERE piece_cid = ?",
+            (time.time() - 7200, "bafkzcibtick"))
+        conn.commit()
+    finally:
+        conn.close()
+    tick_recovered = RetrievabilitySink(store_path=tick_path)
+    with caplog.at_level(
+            logging.INFO,
+            logger="haven_cli.services.retrievability_sink"):
+        outcomes = await tick_recovered.drain_once(
+            probe_status=true_probe, consume_failure_budget=False)
+    assert outcomes[0]["outcome"] == "retrievable"
+    assert 7200 <= outcomes[0]["age_seconds"] < 7260
+    assert outcomes[0]["attempts"] == 0
+    assert outcomes[0]["probe_source"] == "tick"
+    assert "age_clock_anomaly" not in outcomes[0]
+    assert "dish flipped retrievable piece=bafkzcibtick" in caplog.text
+    assert "age_seconds=" in caplog.text
+    assert "attempts=0" in caplog.text
+    assert "probe_source=tick" in caplog.text
+    caplog.clear()
+
+    # Kickoff flip after a definitive miss: attempts carried over.
+    kickoff_path = tmp_path / "kickoff_sink.db"
+    kickoff_sink = RetrievabilitySink(store_path=kickoff_path)
+    kickoff_sink.add(_dish(piece_cid="bafkzcibkickoff"))
+    conn = sqlite3.connect(str(kickoff_path))
+    try:
+        conn.execute(
+            "UPDATE retrievability_dishes SET created_at = ?"
+            " WHERE piece_cid = ?",
+            (time.time() - 3600, "bafkzcibkickoff"))
+        conn.commit()
+    finally:
+        conn.close()
+    kickoff_recovered = RetrievabilitySink(store_path=kickoff_path)
+    probe = await _probe_sequence([False, True])
+    with caplog.at_level(
+            logging.INFO,
+            logger="haven_cli.services.retrievability_sink"):
+        outcomes = await kickoff_recovered.drain_once(probe_status=probe)
+        assert outcomes[0]["outcome"] == "pending"
+        assert outcomes[0]["attempts"] == 1
+        outcomes = await kickoff_recovered.drain_once(probe_status=probe)
+    assert outcomes[0]["outcome"] == "retrievable"
+    assert 3600 <= outcomes[0]["age_seconds"] < 3660
+    assert outcomes[0]["attempts"] == 1
+    assert outcomes[0]["probe_source"] == "kickoff"
+    assert "age_seconds=" in caplog.text
+    assert "attempts=1" in caplog.text
+    assert "probe_source=kickoff" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_flip_future_created_at_clamps_age_and_marks_anomaly(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store_path = tmp_path / "skew_sink.db"
+    sink = RetrievabilitySink(store_path=store_path)
+    sink.add(_dish())
+    conn = sqlite3.connect(str(store_path))
+    try:
+        conn.execute(
+            "UPDATE retrievability_dishes SET created_at = ?"
+            " WHERE piece_cid = ?", (time.time() + 3600, PIECE))
+        conn.commit()
+    finally:
+        conn.close()
+    recovered = RetrievabilitySink(store_path=store_path)
+
+    async def true_probe(_piece: str) -> bool:
+        return True
+
+    with caplog.at_level(
+            logging.INFO,
+            logger="haven_cli.services.retrievability_sink"):
+        outcomes = await recovered.drain_once(probe_status=true_probe)
+    assert outcomes[0]["outcome"] == "retrievable"
+    assert outcomes[0]["age_seconds"] == 0
+    assert outcomes[0]["attempts"] == 0
+    assert outcomes[0]["probe_source"] == "kickoff"
+    assert outcomes[0]["age_clock_anomaly"] is True
+    assert recovered.pending() == []
+    assert "clock anomaly" in caplog.text
+    assert PIECE in caplog.text
+    assert any(
+        record.levelno >= logging.WARNING
+        and "clock anomaly" in record.getMessage()
+        for record in caplog.records)

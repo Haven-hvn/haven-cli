@@ -336,13 +336,36 @@ class RetrievabilitySink:
                                      "outcome": "pending",
                                      "attempts": dish.attempts})
                     continue
+                created_at = self._pending_since.get(dish.piece_cid)
+                raw_age_seconds = (
+                    time.time() - created_at if created_at is not None else 0.0
+                )
+                age_clock_anomaly = (
+                    created_at is None or raw_age_seconds < 0
+                )
+                age_seconds = 0.0 if age_clock_anomaly else raw_age_seconds
+                probe_source = (
+                    "tick" if not consume_failure_budget else "kickoff"
+                )
+                if age_clock_anomaly:
+                    logger.warning(
+                        "Sink: clock anomaly on flip piece=%s "
+                        "(created_at=%s); age_seconds clamped to 0",
+                        dish.piece_cid, created_at)
                 self._drop_dish(dish.piece_cid)
                 logger.info(
-                    "Sink: dish flipped retrievable piece=%s video=%s",
-                    dish.piece_cid, dish.video_id)
-                outcomes.append({"piece_cid": dish.piece_cid,
+                    "Sink: dish flipped retrievable piece=%s video=%s "
+                    "age_seconds=%s attempts=%s probe_source=%s",
+                    dish.piece_cid, dish.video_id, age_seconds,
+                    dish.attempts, probe_source)
+                outcome: dict[str, Any] = {"piece_cid": dish.piece_cid,
                                  "outcome": "retrievable",
-                                 "attempts": dish.attempts})
+                                 "attempts": dish.attempts,
+                                 "age_seconds": age_seconds,
+                                 "probe_source": probe_source}
+                if age_clock_anomaly:
+                    outcome["age_clock_anomaly"] = True
+                outcomes.append(outcome)
                 continue
 
             if not consume_failure_budget:
