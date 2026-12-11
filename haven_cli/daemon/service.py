@@ -12,6 +12,7 @@ import logging
 import os
 import signal
 import sys
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -297,8 +298,9 @@ class HavenDaemon:
                 provider_health_loop(
                     HealthDeps(
                         provider_ids=provider_ids_from_config(self._config),
-                        drain_retrievability_sink=(
-                            self._pipeline_manager.drain_retrievability_sink_and_requeue
+                        drain_retrievability_sink=partial(
+                            self._pipeline_manager.drain_retrievability_sink_and_requeue,
+                            consume_failure_budget=False,
                         ),
                         **copies_deps_from_config(self._config),
                     ),

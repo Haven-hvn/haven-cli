@@ -85,12 +85,17 @@ class RetrievabilitySink:
         store: Any = None,
         on_retrievable: Callable[[Dish], Any] | None = None,
         on_permanent: Callable[[Dish], Any] | None = None,
+        consume_failure_budget: bool = True,
     ) -> list[dict[str, Any]]:
         """Probe every dish once; returns one outcome dict per dish.
 
         ``probe_status(piece_cid)`` returns True (retrievable), False
         (definitively not), or None/raises (unknown -- no iteration is
-        consumed). ``probe_providers(piece_cid)`` maps providerId ->
+        consumed). ``consume_failure_budget=False`` makes a definitive
+        False verdict probe-only: the dish's attempts are not
+        incremented, it is never dropped, and ``on_permanent`` is not
+        called (outcome stays "pending" with attempts unchanged).
+        ``probe_providers(piece_cid)`` maps providerId ->
         range-capable and is used only to heal reputation on a flip.
         """
         outcomes: list[dict[str, Any]] = []
@@ -126,6 +131,16 @@ class RetrievabilitySink:
                     dish.piece_cid, dish.video_id)
                 outcomes.append({"piece_cid": dish.piece_cid,
                                  "outcome": "retrievable",
+                                 "attempts": dish.attempts})
+                continue
+
+            if not consume_failure_budget:
+                logger.info(
+                    "Sink: dish still not retrievable (probe-only) "
+                    "piece=%s attempts=%s/%s",
+                    dish.piece_cid, dish.attempts, self.max_iterations)
+                outcomes.append({"piece_cid": dish.piece_cid,
+                                 "outcome": "pending",
                                  "attempts": dish.attempts})
                 continue
 

@@ -19,13 +19,17 @@ class _RecordingStep(PipelineStep):
         self.seen: list[str] = []
         self._flipped = flipped
         self.drains = 0
+        self.flags: list[bool] = []
 
     @property
     def name(self) -> str:
         return "record"
 
-    async def drain_retrievability_sink(self):
+    async def drain_retrievability_sink(
+        self, *, consume_failure_budget: bool = True,
+    ):
         self.drains += 1
+        self.flags.append(consume_failure_budget)
         return self._flipped
 
     async def process(self, context: PipelineContext) -> StepResult:

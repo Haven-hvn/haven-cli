@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -23,7 +24,7 @@ from haven_cli.pipeline.context import PipelineContext
 from haven_cli.pipeline.manager import PipelineManager
 from haven_cli.pipeline.results import StepResult
 from haven_cli.pipeline.step import PipelineStep
-from haven_cli.services.retrievability_sink import Dish
+from haven_cli.services.retrievability_sink import Dish, RetrievabilitySink
 
 
 def _piece(**overrides):
@@ -36,39 +37,93 @@ def _piece(**overrides):
     return LatestPiece(**fields)
 
 
-class _RecordingSinkStep(PipelineStep):
-    """Step double owning a fake sink drain; records pipeline runs.
+class _StubStore:
+    """Reputation-store stub recording provider-credit calls."""
 
-    It stands in for the pipeline a requeued dish runs through to
-    Arkiv sync: the dish path appearing in ``seen`` is the requeue
-    assertion. The fake drain mimics the real sink: a flipped dish
-    is consumed by the first drain that returns it (the real sink
-    deletes it), later drains return [].
+    def __init__(self) -> None:
+        self.outcomes: list[tuple[int, bool]] = []
+        self.ranges: list[tuple[int, bool]] = []
+        self.copies: list[tuple[str, int, bool]] = []
+
+    def record_outcome(self, provider_id: int, *, success: bool) -> None:
+        self.outcomes.append((provider_id, success))
+
+    def record_range(self, provider_id: int, *, capable: bool) -> None:
+        self.ranges.append((provider_id, capable))
+
+    def record_copy(
+        self, piece_cid: str, provider_id: int, *, range_capable: bool,
+    ) -> None:
+        self.copies.append((piece_cid, provider_id, range_capable))
+
+
+class _RecordingSinkStep(PipelineStep):
+    """Step double delegating drain to a real RetrievabilitySink.
+
+    Records pipeline runs (``seen`` gaining the dish path is the
+    requeue assertion), the ``consume_failure_budget`` flags it
+    receives, and the persisted/permanent callbacks, while the sink
+    itself is the real implementation driven by stubbed probes.
     """
 
-    def __init__(self, flipped: list[Dish], *, drain_delay: float = 0.0) -> None:
+    def __init__(
+        self, dishes: list[Dish], *, verdict: bool = True,
+        drain_delay: float = 0.0,
+    ) -> None:
         super().__init__()
         self.seen: list[str] = []
-        self._flipped = list(flipped)
+        self.verdict = verdict
         self.drain_delay = drain_delay
         self.drains = 0
+        self.flags: list[bool] = []
         self.in_flight = 0
         self.max_in_flight = 0
+        self.persisted: list[Dish] = []
+        self.permanent: list[Dish] = []
+        self.store = _StubStore()
+        self._sink = RetrievabilitySink()
+        for dish in dishes:
+            self._sink.add(dish)
 
     @property
     def name(self) -> str:
         return "sync"
 
-    async def drain_retrievability_sink(self) -> list[Dish]:
+    async def drain_retrievability_sink(
+        self, *, consume_failure_budget: bool = True,
+    ) -> list[Dish]:
         self.drains += 1
+        self.flags.append(consume_failure_budget)
         self.in_flight += 1
         self.max_in_flight = max(self.max_in_flight, self.in_flight)
         try:
             if self.drain_delay:
                 await asyncio.sleep(self.drain_delay)
-            if self._flipped:
-                return [self._flipped.pop(0)]
-            return []
+
+            async def probe_status(piece_cid: str) -> bool:
+                return self.verdict
+
+            async def probe_providers(piece_cid: str) -> dict[int, bool]:
+                return {9: True}
+
+            flipped: list[Dish] = []
+
+            def on_retrievable(dish: Dish) -> None:
+                self.persisted.append(dish)
+                flipped.append(dish)
+
+            def on_permanent(dish: Dish) -> None:
+                self.permanent.append(dish)
+
+            await self._sink.drain_once(
+                probe_status=probe_status,
+                probe_providers=probe_providers,
+                store=self.store,
+                on_retrievable=on_retrievable,
+                on_permanent=on_permanent,
+                consume_failure_budget=consume_failure_budget,
+            )
+            return flipped
         finally:
             self.in_flight -= 1
 
@@ -256,7 +311,10 @@ class TestTickSinkDrain:
 
         deps = HealthDeps(
             lookup_latest=lambda: _piece(), probe=probe, provider_ids=(9,),
-            drain_retrievability_sink=manager.drain_retrievability_sink_and_requeue,
+            drain_retrievability_sink=partial(
+                manager.drain_retrievability_sink_and_requeue,
+                consume_failure_budget=False,
+            ),
         )
         stop = asyncio.Event()
         task = asyncio.create_task(provider_health_loop(
@@ -270,10 +328,17 @@ class TestTickSinkDrain:
         finally:
             stop.set()
             await asyncio.wait_for(task, timeout=2)
-        # The tick drain consumed the flipped dish and requeued its
-        # pipeline (which runs the sync step), exactly once.
+        # The tick drain (bound probe-only, as service.py binds it)
+        # consumed the flipped dish: providers credited, persist
+        # callback fired, and its pipeline requeued to sync once.
         assert step.seen.count(str(dish_file)) == 1
         assert step.drains >= 1
+        assert step.flags and all(flag is False for flag in step.flags)
+        assert step.persisted == [dish]
+        assert step.store.outcomes == [(9, True)]
+        assert step.store.ranges == [(9, True)]
+        assert step.store.copies == [(dish.piece_cid, 9, True)]
+        assert step.permanent == []
 
     @pytest.mark.asyncio
     async def test_concurrent_tick_and_kickoff_drains_single_flight(
@@ -288,18 +353,91 @@ class TestTickSinkDrain:
         step = _RecordingSinkStep([dish], drain_delay=0.05)
         manager = PipelineManager(max_concurrent=1)
         manager.register_step(step)
+        tick_drain = partial(
+            manager.drain_retrievability_sink_and_requeue,
+            consume_failure_budget=False,
+        )
 
         await asyncio.gather(
-            manager.drain_retrievability_sink_and_requeue(),
+            tick_drain(),
             manager.process(PipelineContext(source_path=current_file)),
         )
 
-        # Both paths drained, but never concurrently, and the flipped
-        # dish was consumed/requeued exactly once.
+        # Both paths drained (tick probe-only, kickoff consuming),
+        # but never concurrently, and the flipped dish was
+        # consumed/requeued exactly once.
         assert step.drains == 2
         assert step.max_in_flight == 1
+        assert set(step.flags) == {False, True}
+        assert step.persisted == [dish]
         assert step.seen.count(str(dish_file)) == 1
         assert step.seen.count(str(current_file)) == 1
+
+    @pytest.mark.asyncio
+    async def test_tick_probe_only_drains_leave_failure_budget_intact(
+        self, tmp_path: Path,
+    ) -> None:
+        dish_file = tmp_path / "dish.mp4"
+        dish_file.write_bytes(b"x")
+        dish = Dish(video_id=1, job_id=2, video_path=str(dish_file),
+                    root_cid="bafyroot", piece_cid="bafkpiece")
+        step = _RecordingSinkStep([dish], verdict=False)
+        manager = PipelineManager(max_concurrent=1)
+        manager.register_step(step)
+        tick_drain = partial(
+            manager.drain_retrievability_sink_and_requeue,
+            consume_failure_budget=False,
+        )
+
+        for _ in range(3):
+            await tick_drain()
+
+        # Three definitive misses on probe-only ticks: the dish is
+        # still pending with its failure budget fully intact.
+        assert step._sink.pending() == [dish]
+        assert dish.attempts == 0
+        assert step.permanent == []
+        assert step.persisted == []
+        assert step.flags == [False, False, False]
+        assert step.seen == []
+
+    @pytest.mark.asyncio
+    async def test_kickoff_drains_consume_budget_after_probe_only_ticks(
+        self, tmp_path: Path,
+    ) -> None:
+        dish_file = tmp_path / "dish.mp4"
+        dish_file.write_bytes(b"x")
+        current_file = tmp_path / "current.mp4"
+        current_file.write_bytes(b"y")
+        dish = Dish(video_id=1, job_id=2, video_path=str(dish_file),
+                    root_cid="bafyroot", piece_cid="bafkpiece")
+        step = _RecordingSinkStep([dish], verdict=False)
+        manager = PipelineManager(max_concurrent=1)
+        manager.register_step(step)
+        tick_drain = partial(
+            manager.drain_retrievability_sink_and_requeue,
+            consume_failure_budget=False,
+        )
+
+        for _ in range(3):
+            await tick_drain()
+        assert dish.attempts == 0
+
+        # Kickoff drains are the sole budget consumers: attempts go
+        # 1, 2, then the dish drops with exactly one on_permanent.
+        for expected_attempts in (1, 2):
+            await manager.process(PipelineContext(source_path=current_file))
+            assert dish.attempts == expected_attempts
+            assert step._sink.pending() == [dish]
+            assert step.permanent == []
+        await manager.process(PipelineContext(source_path=current_file))
+
+        assert dish.attempts == 3
+        assert step._sink.pending() == []
+        assert step.permanent == [dish]
+        assert step.flags == [False, False, False, True, True, True]
+        assert step.seen == [str(current_file)] * 3
+        assert step.persisted == []
 
     @pytest.mark.asyncio
     async def test_tick_drain_failure_does_not_kill_loop(

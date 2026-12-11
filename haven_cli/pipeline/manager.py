@@ -130,6 +130,7 @@ class PipelineManager:
         *,
         exclude_video_path: str | None = None,
         base_options: dict[str, Any] | None = None,
+        consume_failure_budget: bool = True,
     ) -> list[Any]:
         """Drain the retrievability sink once and requeue flipped dishes.
 
@@ -148,6 +149,10 @@ class PipelineManager:
                 itself. Tick drains pass None (no triggering job).
             base_options: Options inherited by requeued contexts
                 (the triggering context's options at kickoff).
+            consume_failure_budget: When False (provider-health tick
+                drains), a definitive not-retrievable verdict does not
+                consume the dish's failure budget. Kickoff drains pass
+                True explicitly, the only budget-consuming path.
 
         Returns:
             The flipped dishes that were actually requeued.
@@ -156,7 +161,8 @@ class PipelineManager:
             return []
         async with self._sink_drain_lock:
             try:
-                flipped = await self._sink_drain()
+                flipped = await self._sink_drain(
+                    consume_failure_budget=consume_failure_budget)
             except Exception as exc:  # sink must never block a real job
                 logger.warning("Retrievability sink drain failed: %s", exc)
                 flipped = []
@@ -202,6 +208,7 @@ class PipelineManager:
             await self.drain_retrievability_sink_and_requeue(
                 exclude_video_path=context.video_path,
                 base_options=context.options,
+                consume_failure_budget=True,
             )
 
         started_at = datetime.now(timezone.utc)

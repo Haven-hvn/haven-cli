@@ -944,7 +944,9 @@ class UploadStep(ConditionalStep):
         base = Path(str(data_dir)) if data_dir else Path.cwd()
         return ReputationStore(base / "reputation.db")
 
-    async def drain_retrievability_sink(self) -> List[Any]:
+    async def drain_retrievability_sink(
+        self, *, consume_failure_budget: bool = True,
+    ) -> List[Any]:
         """One sink iteration; returns dishes that flipped retrievable.
 
         Called by the pipeline manager when a later job kicks off.
@@ -996,6 +998,7 @@ class UploadStep(ConditionalStep):
                 store=store,
                 on_retrievable=_on_retrievable,
                 on_permanent=mark_permanently_failed,
+                consume_failure_budget=consume_failure_budget,
             )
         except Exception as exc:  # never block the triggering job
             logger.warning("Retrievability sink drain failed: %s", exc)
