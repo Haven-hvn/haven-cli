@@ -11,7 +11,10 @@ Transport errors are "unknown" and never consume an iteration.
 
 from __future__ import annotations
 
+import sqlite3
+import time
 from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine
@@ -204,3 +207,259 @@ def test_persist_and_permanent_write_existing_columns_only(db):
     # Permanent failure of the job never invents a CID for the video.
     assert v.cid == "bafyroot"  # unchanged from the earlier flip
     s.close()
+
+
+def _stored_row(store_path: Path, piece_cid: str) -> tuple | None:
+    conn = sqlite3.connect(str(store_path))
+    try:
+        row = conn.execute(
+            "SELECT attempts, created_at, updated_at, video_path"
+            " FROM retrievability_dishes WHERE piece_cid = ?",
+            (piece_cid,),
+        ).fetchone()
+    finally:
+        conn.close()
+    return tuple(row) if row is not None else None
+
+
+@pytest.mark.asyncio
+async def test_persistence_restart_recovery(tmp_path: Path) -> None:
+    store_path = tmp_path / "retrievability_sink.db"
+    sink = RetrievabilitySink(store_path=store_path)
+    sink.add(_dish(filecoin_uploaded_at="2026-01-01T00:00:00+00:00"))
+
+    async def probe(_piece: str) -> bool:
+        return False
+
+    await sink.drain_once(probe_status=probe)
+    recovered = RetrievabilitySink(store_path=store_path)
+    pending = recovered.pending()
+    assert len(pending) == 1
+    dish = pending[0]
+    assert dish.piece_cid == PIECE
+    assert dish.video_id == 7 and dish.job_id == 11
+    assert dish.root_cid == "bafyroot"
+    assert dish.filecoin_data_set_id == "42"
+    assert dish.filecoin_uploaded_at == "2026-01-01T00:00:00+00:00"
+    assert dish.video_path == "/tmp/v.mp4"
+    assert dish.attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_persistence_budget_across_restart(tmp_path: Path) -> None:
+    store_path = tmp_path / "retrievability_sink.db"
+    sink = RetrievabilitySink(max_iterations=3, store_path=store_path)
+    sink.add(_dish())
+
+    async def probe(_piece: str) -> bool:
+        return False
+
+    for _ in range(3):
+        outcomes = await sink.drain_once(
+            probe_status=probe, consume_failure_budget=False)
+        assert outcomes[0]["outcome"] == "pending"
+    row = _stored_row(store_path, PIECE)
+    assert row is not None and row[0] == 0
+
+    recovered = RetrievabilitySink(max_iterations=3, store_path=store_path)
+    assert recovered.pending()[0].attempts == 0
+    for expected in (1, 2):
+        await recovered.drain_once(probe_status=probe)
+        row = _stored_row(store_path, PIECE)
+        assert row is not None and row[0] == expected
+
+    permanent: list[Dish] = []
+
+    def on_permanent(dish: Dish) -> None:
+        permanent.append(dish)
+
+    outcomes = await recovered.drain_once(
+        probe_status=probe, on_permanent=on_permanent)
+    assert outcomes[0]["outcome"] == "permanent"
+    assert [d.piece_cid for d in permanent] == [PIECE]
+    assert recovered.pending() == []
+    assert _stored_row(store_path, PIECE) is None
+
+
+@pytest.mark.asyncio
+async def test_persistence_flip_persist_failure_retains(
+    tmp_path: Path,
+) -> None:
+    store_path = tmp_path / "retrievability_sink.db"
+    sink = RetrievabilitySink(store_path=store_path)
+    sink.add(_dish())
+
+    async def probe(_piece: str) -> bool:
+        return True
+
+    def failing(_dish: Dish) -> bool:
+        return False
+
+    outcomes = await sink.drain_once(
+        probe_status=probe, on_retrievable=failing)
+    assert outcomes[0]["outcome"] == "pending"
+    assert [d.piece_cid for d in sink.pending()] == [PIECE]
+    assert _stored_row(store_path, PIECE) is not None
+
+    flipped: list[Dish] = []
+
+    def succeeding(dish: Dish) -> bool:
+        flipped.append(dish)
+        return True
+
+    outcomes = await sink.drain_once(
+        probe_status=probe, on_retrievable=succeeding)
+    assert outcomes[0]["outcome"] == "retrievable"
+    assert [d.piece_cid for d in flipped] == [PIECE]
+    assert sink.pending() == []
+    assert _stored_row(store_path, PIECE) is None
+
+
+@pytest.mark.asyncio
+async def test_persistence_permanent_failure_retains(
+    tmp_path: Path,
+) -> None:
+    store_path = tmp_path / "retrievability_sink.db"
+    sink = RetrievabilitySink(max_iterations=1, store_path=store_path)
+    sink.add(_dish())
+
+    async def probe(_piece: str) -> bool:
+        return False
+
+    def failing(_dish: Dish) -> bool:
+        return False
+
+    outcomes = await sink.drain_once(
+        probe_status=probe, on_permanent=failing)
+    assert outcomes[0]["outcome"] == "pending"
+    assert [d.piece_cid for d in sink.pending()] == [PIECE]
+    row = _stored_row(store_path, PIECE)
+    assert row is not None and row[0] == 1
+
+    marked: list[Dish] = []
+
+    def succeeding(dish: Dish) -> bool:
+        marked.append(dish)
+        return True
+
+    outcomes = await sink.drain_once(
+        probe_status=probe, on_permanent=succeeding)
+    assert outcomes[0]["outcome"] == "permanent"
+    assert [d.piece_cid for d in marked] == [PIECE]
+    assert sink.pending() == []
+    assert _stored_row(store_path, PIECE) is None
+
+
+@pytest.mark.asyncio
+async def test_persistence_no_write_on_unknown_or_probe_only(
+    tmp_path: Path,
+) -> None:
+    store_path = tmp_path / "retrievability_sink.db"
+    sink = RetrievabilitySink(max_iterations=3, store_path=store_path)
+    sink.add(_dish())
+    before = _stored_row(store_path, PIECE)
+    assert before is not None
+
+    probe = await _probe_sequence([RuntimeError("rpc down"), None])
+
+    async def false_probe(_piece: str) -> bool:
+        return False
+
+    outcomes = await sink.drain_once(probe_status=probe)
+    assert outcomes[0]["outcome"] == "unknown"
+    assert _stored_row(store_path, PIECE) == before
+    outcomes = await sink.drain_once(probe_status=probe)
+    assert outcomes[0]["outcome"] == "unknown"
+    assert _stored_row(store_path, PIECE) == before
+    outcomes = await sink.drain_once(
+        probe_status=false_probe, consume_failure_budget=False)
+    assert outcomes[0]["outcome"] == "pending"
+    assert _stored_row(store_path, PIECE) == before
+
+
+@pytest.mark.asyncio
+async def test_persistence_duplicate_add_preserves_attempts(
+    tmp_path: Path,
+) -> None:
+    store_path = tmp_path / "retrievability_sink.db"
+    sink = RetrievabilitySink(max_iterations=3, store_path=store_path)
+    sink.add(_dish())
+
+    async def probe(_piece: str) -> bool:
+        return False
+
+    await sink.drain_once(probe_status=probe)
+    before = _stored_row(store_path, PIECE)
+    assert before is not None and before[0] == 1
+
+    sink.add(_dish())
+    assert sink.pending()[0].attempts == 1
+    after = _stored_row(store_path, PIECE)
+    assert after is not None
+    assert after[0] == 1
+    assert after[1] == before[1]
+
+
+@pytest.mark.asyncio
+async def test_persistence_missing_and_corrupt_store_fallback(
+    tmp_path: Path,
+) -> None:
+    missing = tmp_path / "nested" / "retrievability_sink.db"
+    sink = RetrievabilitySink(store_path=missing)
+    assert sink.pending() == []
+
+    async def probe(_piece: str) -> bool:
+        return False
+
+    sink.add(_dish())
+    await sink.drain_once(probe_status=probe)
+    assert sink.pending()[0].attempts == 1
+    assert missing.exists()
+
+    corrupt = tmp_path / "corrupt.db"
+    corrupt.write_bytes(b"not a database")
+    fallback = RetrievabilitySink(store_path=corrupt)
+    assert fallback.pending() == []
+    fallback.add(_dish())
+    await fallback.drain_once(probe_status=probe)
+    assert fallback.pending()[0].attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_persistence_age_cap_sweeps_at_load(
+    tmp_path: Path,
+) -> None:
+    store_path = tmp_path / "retrievability_sink.db"
+    sink = RetrievabilitySink(store_path=store_path)
+    sink.add(_dish())
+    sink.add(_dish(piece_cid="bafkzcibfresh"))
+    now = time.time()
+    conn = sqlite3.connect(str(store_path))
+    try:
+        conn.execute(
+            "UPDATE retrievability_dishes SET created_at = ?"
+            " WHERE piece_cid = ?", (now - 31 * 86400, PIECE))
+        conn.execute(
+            "UPDATE retrievability_dishes SET created_at = ?"
+            " WHERE piece_cid = ?", (now - 29 * 86400, "bafkzcibfresh"))
+        conn.commit()
+    finally:
+        conn.close()
+
+    recovered = RetrievabilitySink(store_path=store_path)
+    assert [d.piece_cid for d in recovered.pending()] == ["bafkzcibfresh"]
+    assert _stored_row(store_path, PIECE) is None
+    assert _stored_row(store_path, "bafkzcibfresh") is not None
+
+    permanent: list[Dish] = []
+
+    def on_permanent(dish: Dish) -> None:
+        permanent.append(dish)
+
+    async def probe_unknown(_piece: str) -> None:
+        return None
+
+    outcomes = await recovered.drain_once(
+        probe_status=probe_unknown, on_permanent=on_permanent)
+    assert outcomes[0]["outcome"] == "unknown"
+    assert permanent == []

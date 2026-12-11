@@ -13,23 +13,61 @@ definitively not retrievable for ``max_iterations`` drains is dropped
 and its job is permanently failed. Transport errors (RPC down, probe
 timeout) are "unknown" and never consume an iteration.
 
-The sink is deliberately in-memory only: a daemon restart drops every
-dish, leaving the upload job ``failed`` in the DB, and the next
-scheduled run re-uploads exactly as before this module existed. No DB
-schema change is required -- persistence on a flip writes only the
-existing ``videos`` / ``upload_jobs`` columns.
+The sink optionally persists pending dishes in an actor-local
+SQLite file (``{data_dir}/retrievability_sink.db``, stdlib
+``sqlite3``), so a daemon restart recovers them with their attempt
+counts instead of dropping them; ``store_path=None`` (the default)
+keeps the pure in-memory semantics above for tests and legacy
+callers. Recovery happens at construction; rows older than 30 days
+are dropped at load and at drain start without marking the job
+permanently failed (expiry only, exactly as a restart-drop left
+it). No main-DB schema change is required -- persistence on a
+flip writes only the existing ``videos`` / ``upload_jobs``
+columns. There is no cross-store atomicity between the sink file
+and the main DB: a crash after a flip persisted but before its
+sink row was deleted re-probes and re-persists the dish on the
+next drain. Any store failure (missing/corrupt/unwritable file)
+logs a warning, disables the store for this instance, and falls
+back to in-memory semantics; construction, ``add``, and drain
+never raise for store reasons.
 """
 
 from __future__ import annotations
 
 import inspect
 import logging
+import sqlite3
+import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_ITERATIONS = 3
+
+# Rank-1 actor-local persistence: pending dishes live in a separate
+# SQLite file (mirroring services/reputation.py), never in the main
+# DB. Rows whose created_at is older than this cap are dropped at
+# recovery load and at drain start (expiry only -- the job is NOT
+# marked permanently failed, exactly as a restart-drop left it).
+_STORE_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
+
+_STORE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS retrievability_dishes (
+    piece_cid TEXT PRIMARY KEY,
+    video_id INTEGER NULL,
+    job_id INTEGER NULL,
+    root_cid TEXT NOT NULL,
+    filecoin_data_set_id TEXT NULL,
+    filecoin_uploaded_at TEXT NULL,
+    video_path TEXT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    schema_version INTEGER NOT NULL DEFAULT 1
+)
+"""
 
 
 @dataclass
@@ -53,19 +91,49 @@ async def _maybe_await(value: Any) -> Any:
 
 
 class RetrievabilitySink:
-    """Bounded in-memory set of dishes, keyed by piece CID."""
+    """Set of pending dishes, keyed by piece CID, optionally persisted."""
 
-    def __init__(self, max_iterations: int = DEFAULT_MAX_ITERATIONS) -> None:
+    def __init__(
+        self,
+        max_iterations: int = DEFAULT_MAX_ITERATIONS,
+        store_path: Path | str | None = None,
+    ) -> None:
         self.max_iterations = max(1, int(max_iterations))
         self._dishes: dict[str, Dish] = {}
+        self._pending_since: dict[str, float] = {}
+        self._store_enabled = False
+        self._conn: sqlite3.Connection | None = None
+        self._store_path: Path | None = None
+        if store_path is None:
+            return
+        self._store_path = Path(store_path)
+        try:
+            self._store_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(self._store_path))
+            self._conn.executescript(_STORE_SCHEMA)
+            self._conn.commit()
+            self._store_enabled = True
+            self._load_pending()
+        except Exception as exc:  # never raise: start empty, in-memory
+            self._disable_store("initialisation", exc)
+            self._dishes.clear()
+            self._pending_since.clear()
 
     def add(self, dish: Dish) -> None:
         if not dish.piece_cid:
             return
+        now = time.time()
         existing = self._dishes.get(dish.piece_cid)
         if existing is not None:
+            # Duplicate piece: attempts carry over and the original
+            # created_at (pending-since / store row) is preserved.
             dish.attempts = existing.attempts
+            created_at = self._pending_since.get(dish.piece_cid, now)
+        else:
+            created_at = now
         self._dishes[dish.piece_cid] = dish
+        self._pending_since[dish.piece_cid] = created_at
+        self._persist_add(dish, created_at, now)
         logger.info(
             "Sink: added dish piece=%s video=%s attempts=%s/%s",
             dish.piece_cid, dish.video_id, dish.attempts, self.max_iterations,
@@ -76,6 +144,129 @@ class RetrievabilitySink:
 
     def __len__(self) -> int:
         return len(self._dishes)
+
+    def _drop_dish(self, piece_cid: str) -> None:
+        self._dishes.pop(piece_cid, None)
+        self._pending_since.pop(piece_cid, None)
+        self._persist_delete(piece_cid)
+
+    def _sweep_expired(self, now: float) -> None:
+        cutoff = now - _STORE_MAX_AGE_SECONDS
+        for piece_cid, created_at in list(self._pending_since.items()):
+            if created_at >= cutoff:
+                continue
+            logger.warning(
+                "Sink: expired dish piece=%s age=%.1fd dropped "
+                "(30d cap); job left as-is",
+                piece_cid, (now - created_at) / 86400)
+            self._drop_dish(piece_cid)
+
+    def _load_pending(self) -> None:
+        if self._conn is None:
+            return
+        now = time.time()
+        cutoff = now - _STORE_MAX_AGE_SECONDS
+        rows = self._conn.execute(
+            "SELECT piece_cid, video_id, job_id, root_cid,"
+            " filecoin_data_set_id, filecoin_uploaded_at, video_path,"
+            " attempts, created_at FROM retrievability_dishes"
+        ).fetchall()
+        expired: list[str] = []
+        for row in rows:
+            (piece_cid, video_id, job_id, root_cid, data_set_id,
+             uploaded_at, video_path, attempts, created_at) = row
+            if not piece_cid:
+                continue
+            created = float(created_at)
+            if created < cutoff:
+                expired.append(piece_cid)
+                logger.warning(
+                    "Sink: expired dish piece=%s age=%.1fd dropped "
+                    "(30d cap); job left as-is",
+                    piece_cid, (now - created) / 86400)
+                continue
+            self._dishes[piece_cid] = Dish(
+                video_id=video_id,
+                job_id=job_id,
+                video_path=video_path or "",
+                root_cid=root_cid,
+                piece_cid=piece_cid,
+                filecoin_data_set_id=data_set_id,
+                filecoin_uploaded_at=uploaded_at,
+                attempts=int(attempts),
+            )
+            self._pending_since[piece_cid] = created
+        if expired:
+            self._conn.executemany(
+                "DELETE FROM retrievability_dishes WHERE piece_cid = ?",
+                [(piece_cid,) for piece_cid in expired])
+            self._conn.commit()
+
+    def _persist_add(
+        self, dish: Dish, created_at: float, updated_at: float
+    ) -> None:
+        if not self._store_enabled or self._conn is None:
+            return
+        try:
+            self._conn.execute(
+                "INSERT INTO retrievability_dishes"
+                " (piece_cid, video_id, job_id, root_cid,"
+                " filecoin_data_set_id, filecoin_uploaded_at,"
+                " video_path, attempts, created_at, updated_at,"
+                " schema_version)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)"
+                " ON CONFLICT(piece_cid) DO UPDATE SET"
+                " video_id=excluded.video_id,"
+                " job_id=excluded.job_id,"
+                " root_cid=excluded.root_cid,"
+                " filecoin_data_set_id=excluded.filecoin_data_set_id,"
+                " filecoin_uploaded_at=excluded.filecoin_uploaded_at,"
+                " video_path=excluded.video_path,"
+                " attempts=excluded.attempts,"
+                " updated_at=excluded.updated_at",
+                (dish.piece_cid, dish.video_id, dish.job_id,
+                 dish.root_cid, dish.filecoin_data_set_id,
+                 dish.filecoin_uploaded_at, dish.video_path,
+                 dish.attempts, created_at, updated_at))
+            self._conn.commit()
+        except Exception as exc:
+            self._disable_store("add", exc)
+
+    def _persist_attempts(self, dish: Dish, updated_at: float) -> None:
+        if not self._store_enabled or self._conn is None:
+            return
+        try:
+            self._conn.execute(
+                "UPDATE retrievability_dishes"
+                " SET attempts = ?, updated_at = ?"
+                " WHERE piece_cid = ?",
+                (dish.attempts, updated_at, dish.piece_cid))
+            self._conn.commit()
+        except Exception as exc:
+            self._disable_store("attempts update", exc)
+
+    def _persist_delete(self, piece_cid: str) -> None:
+        if not self._store_enabled or self._conn is None:
+            return
+        try:
+            self._conn.execute(
+                "DELETE FROM retrievability_dishes WHERE piece_cid = ?",
+                (piece_cid,))
+            self._conn.commit()
+        except Exception as exc:
+            self._disable_store("delete", exc)
+
+    def _disable_store(self, context: str, exc: Exception) -> None:
+        self._store_enabled = False
+        logger.warning(
+            "Sink store disabled (%s); continuing in-memory only: %s",
+            context, exc)
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                logger.debug("Sink store close failed", exc_info=True)
+            self._conn = None
 
     async def drain_once(
         self,
@@ -98,6 +289,9 @@ class RetrievabilitySink:
         ``probe_providers(piece_cid)`` maps providerId ->
         range-capable and is used only to heal reputation on a flip.
         """
+        # 30d age cap: expired dishes drop before any probing, with
+        # no permanent-fail callback (expiry is row+memory removal).
+        self._sweep_expired(time.time())
         outcomes: list[dict[str, Any]] = []
         for dish in list(self._dishes.values()):
             try:
@@ -123,9 +317,26 @@ class RetrievabilitySink:
                             dish.piece_cid, exc)
                         providers = {}
                     _credit_providers(store, dish, providers)
-                del self._dishes[dish.piece_cid]
+                # Persist BEFORE delete: memory+row are removed only
+                # after the callback signals success. False means the
+                # persist failed and the dish is retained for retry
+                # (providers were already credited above, so a retry
+                # may double-credit them -- accepted and logged);
+                # True/None (legacy callers) mean success.
+                signal = None
                 if on_retrievable is not None:
-                    await _maybe_await(on_retrievable(dish))
+                    signal = await _maybe_await(on_retrievable(dish))
+                if signal is False:
+                    logger.warning(
+                        "Sink: persist failed for flipped dish "
+                        "piece=%s; retaining for retry -- providers "
+                        "may be double-credited on retry (accepted)",
+                        dish.piece_cid)
+                    outcomes.append({"piece_cid": dish.piece_cid,
+                                     "outcome": "pending",
+                                     "attempts": dish.attempts})
+                    continue
+                self._drop_dish(dish.piece_cid)
                 logger.info(
                     "Sink: dish flipped retrievable piece=%s video=%s",
                     dish.piece_cid, dish.video_id)
@@ -145,10 +356,29 @@ class RetrievabilitySink:
                 continue
 
             dish.attempts += 1
+            # Committed in the same step as the increment (never
+            # batched at drain end); unknown and probe-only verdicts
+            # above write nothing.
+            self._persist_attempts(dish, time.time())
             if dish.attempts >= self.max_iterations:
-                del self._dishes[dish.piece_cid]
+                # Persist-before-delete, as on the flip branch:
+                # False retains memory+row so the next
+                # budget-consuming False re-attempts the mark
+                # (attempts may then exceed max_iterations);
+                # True/None mean success.
+                signal = None
                 if on_permanent is not None:
-                    await _maybe_await(on_permanent(dish))
+                    signal = await _maybe_await(on_permanent(dish))
+                if signal is False:
+                    logger.warning(
+                        "Sink: permanent-fail mark failed piece=%s; "
+                        "retaining dish attempts=%s for retry",
+                        dish.piece_cid, dish.attempts)
+                    outcomes.append({"piece_cid": dish.piece_cid,
+                                     "outcome": "pending",
+                                     "attempts": dish.attempts})
+                    continue
+                self._drop_dish(dish.piece_cid)
                 logger.error(
                     "Sink: dish permanently failed piece=%s video=%s "
                     "after %s iterations",

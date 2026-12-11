@@ -20,6 +20,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from haven_cli.config import get_config
@@ -190,7 +191,8 @@ class UploadStep(ConditionalStep):
         from haven_cli.services.retrievability_sink import RetrievabilitySink
 
         self._sink = RetrievabilitySink(
-            max_iterations=int((config or {}).get("sink_max_iterations", 3) or 3)
+            max_iterations=int((config or {}).get("sink_max_iterations", 3) or 3),
+            store_path=self._retrievability_sink_store_path(config or {}),
         )
     
     @property
@@ -944,6 +946,16 @@ class UploadStep(ConditionalStep):
         base = Path(str(data_dir)) if data_dir else Path.cwd()
         return ReputationStore(base / "reputation.db")
 
+    def _retrievability_sink_store_path(self, config: dict) -> Path:
+        """Sink SQLite store path (data_dir/retrievability_sink.db)."""
+        raw = config.get("retrievability_sink_db_path") or self._config.get(
+            "retrievability_sink_db_path")
+        if raw:
+            return Path(str(raw))
+        data_dir = config.get("data_dir") or self._config.get("data_dir")
+        base = Path(str(data_dir)) if data_dir else Path.cwd()
+        return base / "retrievability_sink.db"
+
     async def drain_retrievability_sink(
         self, *, consume_failure_budget: bool = True,
     ) -> List[Any]:
@@ -987,9 +999,11 @@ class UploadStep(ConditionalStep):
 
         flipped: List[Any] = []
 
-        def _on_retrievable(dish: Any) -> None:
-            if persist_retrievable_dish(dish):
+        def _on_retrievable(dish: Any) -> bool:
+            persisted = persist_retrievable_dish(dish)
+            if persisted:
                 flipped.append(dish)
+            return persisted
 
         try:
             await self._sink.drain_once(
