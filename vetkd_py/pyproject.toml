@@ -1,12 +1,12 @@
 [build-system]
-requires = ["maturin>=1.15.0,<2.0"]
+requires = ["maturin==1.16.0"]
 build-backend = "maturin"
 
 [project]
 name = "vetkd_py"
 version = "0.1.0"
 description = "VetKD transport-key unwrap and IBE decrypt for Haven-AOL"
-requires-python = ">=3.10"
+requires-python = "==3.14.*"
 license = "MIT"
 readme = "README.md"
 classifiers = [

@@ -39,7 +39,7 @@ check_python() {
     elif command -v python &> /dev/null; then
         PYTHON_CMD="python"
     else
-        print_error "Python is not installed. Please install Python 3.12 or higher."
+        print_error "Python is not installed. Please install Python ==3.14.* (Python 3.14 required)."
         exit 1
     fi
     
@@ -51,7 +51,7 @@ check_python() {
     print_info "Found Python $PYTHON_VERSION"
     
     if [ "$PYTHON_MAJOR" -lt 3 ] || ([ "$PYTHON_MAJOR" -eq 3 ] && [ "$PYTHON_MINOR" -lt 12 ]); then
-        print_error "Python 3.12 or higher is required. Found Python $PYTHON_VERSION"
+        print_error "Python ==3.14.* (Python 3.14 required). Found Python $PYTHON_VERSION"
         exit 1
     fi
     
@@ -95,13 +95,13 @@ check_vetkd_py() {
     # Only a local checkout actually contains the Rust source to build.
     if [ ! -d "vetkd_py" ] || [ ! -f "vetkd_py/pyproject.toml" ]; then
         print_warning "No local vetkd_py/ source found; cannot build from source."
-        print_warning "Install a Python 3.13 environment, or clone the repo and re-run this installer."
+        print_warning "Install a Python 3.14 environment, or clone the repo and re-run this installer."
         return 0
     fi
 
     if ! command -v maturin &> /dev/null; then
         print_info "Installing maturin (needed to build the vetkd_py native extension)..."
-        $PIP_CMD install maturin --break-system-packages || {
+        $PIP_CMD install maturin==1.16.0 --break-system-packages || {
             print_error "Failed to install maturin; cannot build vetkd_py for Python $PYTHON_VERSION"
             return 1
         }
@@ -135,10 +135,10 @@ install_package() {
     # Check if installing from local source or PyPI
     if [ -f "pyproject.toml" ] && grep -q "haven-cli" pyproject.toml 2>/dev/null; then
         print_info "Installing from local source..."
-        $PIP_CMD install -e . --ignore-installed typing_extensions --break-system-packages
+        $PIP_CMD install -e . --ignore-installed typing_extensions==4.16.0 --break-system-packages
     else
         print_info "Installing from PyPI..."
-        $PIP_CMD install "$PACKAGE_NAME" --ignore-installed typing_extensions --break-system-packages
+        $PIP_CMD install "$PACKAGE_NAME" --ignore-installed typing_extensions==4.16.0 --break-system-packages
     fi
     
     if [ $? -eq 0 ]; then
