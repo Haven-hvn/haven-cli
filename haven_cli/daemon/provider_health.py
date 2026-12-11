@@ -191,6 +191,13 @@ class HealthDeps:
     probe_copy: Callable[[int], Any] | None = None
     replicate_one: Callable[[], Any] | None = None
     target_copies: int = 1
+    # Retrievability-sink drain on each health tick. In production
+    # this is the pipeline manager's guarded drain+requeue helper, so
+    # a dish that flips retrievable between uploads is requeued to
+    # Arkiv sync here instead of waiting for the next job kickoff.
+    # Its return value (flipped dishes) is consumed by that helper,
+    # never discarded here.
+    drain_retrievability_sink: Callable[[], Any] | None = None
 
 
 async def run_provider_health_check(deps: HealthDeps) -> ProviderHealthStatus:
@@ -290,6 +297,14 @@ async def provider_health_loop(
                     target=max(1, deps.target_copies))
             except Exception as exc:  # never kill the health loop
                 logger.error("Upload reconcile failed: %s", exc)
+        # Drain the retrievability sink: a dish that flipped since
+        # the last job kickoff goes through the same drain+requeue
+        # path (single-flighted in the pipeline manager).
+        if deps.drain_retrievability_sink is not None:
+            try:
+                await _maybe_await(deps.drain_retrievability_sink())
+            except Exception as exc:  # never kill the health loop
+                logger.error("Retrievability sink drain failed: %s", exc)
         status = await run_provider_health_check(deps)
         log_health(status)
         if stop_event is not None:

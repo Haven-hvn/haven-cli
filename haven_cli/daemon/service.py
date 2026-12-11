@@ -287,6 +287,9 @@ class HavenDaemon:
         # Background provider/dataset health (item 9, 2nd half). The
         # loop probes the newest seeded piece and logs one
         # "Provider health: …" line per interval; it never raises.
+        # Each tick also drains the retrievability sink through the
+        # pipeline manager's single-flighted drain+requeue helper, so
+        # dishes that flip between job kickoffs are requeued to sync.
         self._provider_health_stop.clear()
         interval = health_interval_from_config(self._config)
         if interval > 0:
@@ -294,6 +297,9 @@ class HavenDaemon:
                 provider_health_loop(
                     HealthDeps(
                         provider_ids=provider_ids_from_config(self._config),
+                        drain_retrievability_sink=(
+                            self._pipeline_manager.drain_retrievability_sink_and_requeue
+                        ),
                         **copies_deps_from_config(self._config),
                     ),
                     interval_seconds=interval,

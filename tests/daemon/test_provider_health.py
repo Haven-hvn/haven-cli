@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
@@ -18,6 +19,11 @@ from haven_cli.daemon.provider_health import (
     provider_health_loop,
     run_provider_health_check,
 )
+from haven_cli.pipeline.context import PipelineContext
+from haven_cli.pipeline.manager import PipelineManager
+from haven_cli.pipeline.results import StepResult
+from haven_cli.pipeline.step import PipelineStep
+from haven_cli.services.retrievability_sink import Dish
 
 
 def _piece(**overrides):
@@ -28,6 +34,47 @@ def _piece(**overrides):
     )
     fields.update(overrides)
     return LatestPiece(**fields)
+
+
+class _RecordingSinkStep(PipelineStep):
+    """Step double owning a fake sink drain; records pipeline runs.
+
+    It stands in for the pipeline a requeued dish runs through to
+    Arkiv sync: the dish path appearing in ``seen`` is the requeue
+    assertion. The fake drain mimics the real sink: a flipped dish
+    is consumed by the first drain that returns it (the real sink
+    deletes it), later drains return [].
+    """
+
+    def __init__(self, flipped: list[Dish], *, drain_delay: float = 0.0) -> None:
+        super().__init__()
+        self.seen: list[str] = []
+        self._flipped = list(flipped)
+        self.drain_delay = drain_delay
+        self.drains = 0
+        self.in_flight = 0
+        self.max_in_flight = 0
+
+    @property
+    def name(self) -> str:
+        return "sync"
+
+    async def drain_retrievability_sink(self) -> list[Dish]:
+        self.drains += 1
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            if self.drain_delay:
+                await asyncio.sleep(self.drain_delay)
+            if self._flipped:
+                return [self._flipped.pop(0)]
+            return []
+        finally:
+            self.in_flight -= 1
+
+    async def process(self, context: PipelineContext) -> StepResult:
+        self.seen.append(context.video_path)
+        return StepResult.ok(self.name)
 
 
 class TestRunCheck:
@@ -189,3 +236,93 @@ class TestReverifyCopies:
         assert summary["dead_providers"] == []
         assert calls == []
         store.close()
+
+
+class TestTickSinkDrain:
+    @pytest.mark.asyncio
+    async def test_tick_drain_requeues_flipped_dish_to_sync(
+        self, tmp_path: Path,
+    ) -> None:
+        dish_file = tmp_path / "dish.mp4"
+        dish_file.write_bytes(b"x")
+        dish = Dish(video_id=1, job_id=2, video_path=str(dish_file),
+                    root_cid="bafyroot", piece_cid="bafkpiece")
+        step = _RecordingSinkStep([dish])
+        manager = PipelineManager(max_concurrent=1)
+        manager.register_step(step)
+
+        async def probe(params: dict[str, str]) -> dict[str, object]:
+            return {"retrievable": True, "status": "active"}
+
+        deps = HealthDeps(
+            lookup_latest=lambda: _piece(), probe=probe, provider_ids=(9,),
+            drain_retrievability_sink=manager.drain_retrievability_sink_and_requeue,
+        )
+        stop = asyncio.Event()
+        task = asyncio.create_task(provider_health_loop(
+            deps, interval_seconds=0.05, stop_event=stop, initial_delay=0.01,
+        ))
+        try:
+            for _ in range(200):
+                if str(dish_file) in step.seen:
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, timeout=2)
+        # The tick drain consumed the flipped dish and requeued its
+        # pipeline (which runs the sync step), exactly once.
+        assert step.seen.count(str(dish_file)) == 1
+        assert step.drains >= 1
+
+    @pytest.mark.asyncio
+    async def test_concurrent_tick_and_kickoff_drains_single_flight(
+        self, tmp_path: Path,
+    ) -> None:
+        dish_file = tmp_path / "dish.mp4"
+        dish_file.write_bytes(b"x")
+        current_file = tmp_path / "current.mp4"
+        current_file.write_bytes(b"y")
+        dish = Dish(video_id=1, job_id=2, video_path=str(dish_file),
+                    root_cid="bafyroot", piece_cid="bafkpiece")
+        step = _RecordingSinkStep([dish], drain_delay=0.05)
+        manager = PipelineManager(max_concurrent=1)
+        manager.register_step(step)
+
+        await asyncio.gather(
+            manager.drain_retrievability_sink_and_requeue(),
+            manager.process(PipelineContext(source_path=current_file)),
+        )
+
+        # Both paths drained, but never concurrently, and the flipped
+        # dish was consumed/requeued exactly once.
+        assert step.drains == 2
+        assert step.max_in_flight == 1
+        assert step.seen.count(str(dish_file)) == 1
+        assert step.seen.count(str(current_file)) == 1
+
+    @pytest.mark.asyncio
+    async def test_tick_drain_failure_does_not_kill_loop(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="haven_cli.daemon.provider_health")
+
+        def exploding_drain() -> None:
+            raise RuntimeError("sink boom")
+
+        async def probe(params: dict[str, str]) -> dict[str, object]:
+            return {"retrievable": True, "status": "active"}
+
+        deps = HealthDeps(
+            lookup_latest=lambda: _piece(), probe=probe, provider_ids=(9,),
+            drain_retrievability_sink=exploding_drain,
+        )
+        stop = asyncio.Event()
+        task = asyncio.create_task(provider_health_loop(
+            deps, interval_seconds=0.05, stop_event=stop, initial_delay=0.01,
+        ))
+        await asyncio.sleep(0.12)
+        stop.set()
+        await asyncio.wait_for(task, timeout=2)
+        assert "Retrievability sink drain failed" in caplog.text
+        assert "Provider health: dataset=52242" in caplog.text
