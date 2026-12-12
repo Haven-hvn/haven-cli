@@ -34,6 +34,7 @@ from haven_cli.services.arkiv_sync import (
     ArkivSyncClient,
     ArkivSyncConfig,
     _build_attributes,
+    sniff_mime,
     _build_payload,
     _extract_transaction_hash,
     _is_413_error,
@@ -164,6 +165,56 @@ class TestBuildArkivConfig:
             enabled=True,
         )
         assert any("Kaolin" in record.message for record in caplog.records)
+
+
+class TestMimeSniffFallback:
+    """todo.md: writer-side sniff — correct mime attr even when metadata
+    extraction left mime_type empty; known mime always wins."""
+
+    def test_id3_and_frame_sync(self):
+        assert sniff_mime(b"ID3xxxx") == "audio/mpeg"
+        assert sniff_mime(bytes([0xFF, 0xFB, 0x90, 0x00])) == "audio/mpeg"
+
+    def test_reserved_frame_bits_no_false_positive(self):
+        assert sniff_mime(bytes([0xFF, 0xE9])) is None  # version reserved
+        assert sniff_mime(bytes([0xFF, 0xF8])) is None  # layer reserved
+
+    def test_magic_table(self):
+        assert sniff_mime(b"RIFF\x00\x00\x00\x00WAVE") == "audio/wav"
+        assert sniff_mime(b"OggS") == "audio/ogg"
+        assert sniff_mime(b"fLaC") == "audio/flac"
+        assert sniff_mime(b"\x00\x00\x00\x18ftypM4A ") == "audio/mp4"
+        assert sniff_mime(b"\x00\x00\x00\x18ftypisom") == "video/mp4"
+        assert sniff_mime(bytes([0x1A, 0x45, 0xDF, 0xA3])) == "video/webm"
+        assert sniff_mime(bytes([0x89, 80, 78, 71, 13, 10, 26, 10])) == "image/png"
+        assert sniff_mime(bytes([255, 216, 255])) == "image/jpeg"
+        assert sniff_mime(b"GIF89a") == "image/gif"
+        assert sniff_mime(b"%PDF-1.7") == "application/pdf"
+        assert sniff_mime(b"PK\x03\x04") == "application/zip"
+
+    def test_miss_and_truncated(self):
+        assert sniff_mime(b"random-bytes") is None
+        assert sniff_mime(b"") is None
+        assert sniff_mime(b"ID") is None
+        assert sniff_mime(bytes([0xFF])) is None
+
+    def test_attributes_sniff_when_mime_type_missing(self, tmp_path):
+        src = tmp_path / "track.mp3.enc"
+        src.write_bytes(b"ID3" + b"\x00" * 13)
+        context = PipelineContext(
+            source_path=src,
+            video_metadata=VideoMetadata(path=str(src), title="t", mime_type="", file_size=16),
+        )
+        assert _build_attributes(context).get("mime") == 4  # audio/mpeg
+
+    def test_known_mime_wins_over_contradictory_magic(self, tmp_path):
+        src = tmp_path / "clip.mp4"
+        src.write_bytes(b"ID3" + b"\x00" * 13)
+        context = PipelineContext(
+            source_path=src,
+            video_metadata=VideoMetadata(path=str(src), title="t", mime_type="video/mp4", file_size=16),
+        )
+        assert _build_attributes(context).get("mime") == 1  # video/mp4, not sniffed
 
 
 class TestBuildPayloadGoldStandard:

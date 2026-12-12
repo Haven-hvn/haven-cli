@@ -177,6 +177,75 @@ def _mime_to_enum(mime_type: str | None) -> int | None:
     return MIME_TO_ENUM.get(mime_type.split(";")[0].strip().lower())
 
 
+def sniff_mime(head: bytes) -> str | None:
+    """Sniff a plaintext head buffer (todo.md magic-byte table).
+
+    Writer-side complement to the reader fallback: called on the source
+    file's leading bytes BEFORE sealing so new records carry the correct
+    ``mime`` attribute. Never run on ciphertext.
+    """
+    if not head:
+        return None
+    if head[:3] == b"ID3":
+        return "audio/mpeg"
+    if len(head) >= 2 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0:
+        version = (head[1] >> 3) & 0x03
+        layer = (head[1] >> 1) & 0x03
+        if version != 1 and layer != 0:
+            return "audio/mpeg"
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "audio/wav"
+    if head[:4] == b"OggS":
+        return "audio/ogg"
+    if head[:4] == b"fLaC":
+        return "audio/flac"
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        brand = head[8:12]
+        if brand in (b"M4A ", b"M4B ", b"M4P ", b"mp41", b"mp42"):
+            return "audio/mp4"
+        if brand == b"qt  ":
+            return "video/quicktime"
+        return "video/mp4"
+    if head[:4] == b"\x1a\x45\xdf\xa3":
+        return "video/webm"
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if head[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if head[:4] == b"GIF8":
+        return "image/gif"
+    if head[:4] == b"%PDF":
+        return "application/pdf"
+    if head[:4] == b"PK\x03\x04":
+        return "application/zip"
+    return None
+
+
+def _sniff_source_mime(context: PipelineContext) -> str | None:
+    """Sniff the source file head, if the plaintext file is still on disk."""
+    path = getattr(context, "source_path", None)
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as fh:
+            return sniff_mime(fh.read(16))
+    except OSError:
+        return None
+
+
+def _effective_mime_enum(context: PipelineContext, video_metadata: Any) -> int | None:
+    """Record mime enum; sniff the plaintext source only when unmapped.
+
+    Metadata first, magic bytes second — a known mime_type always wins,
+    even if the magic disagrees.
+    """
+    declared = video_metadata.mime_type if video_metadata else None
+    enum = _mime_to_enum(declared)
+    if enum is not None:
+        return enum
+    return _mime_to_enum(_sniff_source_mime(context))
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -515,7 +584,7 @@ def _build_attributes(context: PipelineContext) -> dict[str, str | int]:
     # attributes copy (ARKIV_FORMAT 2.0.0: nothing indexed beyond sha256_ct).
 
     # ── Viewer dispatch + display/sort without payload fetch ──
-    mime_enum = _mime_to_enum(video_metadata.mime_type if video_metadata else None)
+    mime_enum = _effective_mime_enum(context, video_metadata)
     if mime_enum is not None:
         attributes["mime"] = mime_enum
     if video_metadata and video_metadata.duration and video_metadata.duration > 0:
