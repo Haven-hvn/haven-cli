@@ -198,6 +198,10 @@ disabled_plugins = []
 # max_video_size = 53687091200           # Maximum video file size in bytes (default: 50 GB)
 #                                        # Files larger than this will be skipped and NOT downloaded
 # select_mode = "all"                    # "all": archive every eligible video; "largest": only the biggest one
+# file_include = ["ABCD", "DCBA"]       # regexes on real file paths in torrent (OR: ANY match keeps); empty = all
+# file_exclude = ["sample", "trailer"]   # regexes on file paths; ANY match rejects that file
+# Forum sources also accept title_include/title_exclude (same OR semantics, case-insensitive)
+# on the thread title, checked before fetching rmdown; and infohash_pattern/size_pattern/title_pattern overrides.
 # max_download_time = 0                  # Maximum time to wait for download in seconds (0 = unlimited)
 # stall_timeout = 300                    # Time with no progress before considering stalled (seconds)
 # min_progress_percent = 0.0             # Minimum progress to accept as partial success

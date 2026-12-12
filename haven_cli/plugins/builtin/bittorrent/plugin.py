@@ -13,6 +13,7 @@ import functools
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -87,6 +88,11 @@ class BitTorrentConfig:
     min_video_size: int = 10 * 1024 * 1024  # 10 MB
     max_video_size: int = 50 * 1024 * 1024 * 1024  # 50 GB
     select_mode: str = "all"  # "all" or "largest"
+    # Regex filters (case-insensitive) on actual file paths inside the
+    # torrent, applied after metadata and before downloading data.
+    # Empty include = accept all; any exclude match rejects the file.
+    file_include: List[str] = field(default_factory=list)
+    file_exclude: List[str] = field(default_factory=list)
     sources: List[Dict[str, Any]] = field(default_factory=list)
     enabled: bool = True
     # Background download tracking options (Option #2)
@@ -123,6 +129,8 @@ class BitTorrentConfig:
             min_video_size=config.get("min_video_size", 10 * 1024 * 1024),
             max_video_size=config.get("max_video_size", 50 * 1024 * 1024 * 1024),
             select_mode=str(config.get("select_mode", "all")).strip().lower(),
+            file_include=list(config.get("file_include") or []),
+            file_exclude=list(config.get("file_exclude") or []),
             sources=config.get("sources", []),
             enabled=config.get("enabled", True),
             max_download_time=config.get("max_download_time", 0),
@@ -325,6 +333,8 @@ class BitTorrentPlugin(ArchiverPlugin):
         min_video_size: int,
         max_video_size: int,
         mode: str = "all",
+        file_include: List[str] | None = None,
+        file_exclude: List[str] | None = None,
     ) -> tuple[List[tuple[int, str, int]], List[tuple[int, str, int, str]]]:
         """Split a torrent's video files into eligible and skipped (B10).
 
@@ -342,6 +352,8 @@ class BitTorrentPlugin(ArchiverPlugin):
             ``(index, file_path, size)`` and skipped items additionally
             carry a human-readable reason.
         """
+        include_re = [re.compile(p, re.IGNORECASE) for p in (file_include or [])]
+        exclude_re = [re.compile(p, re.IGNORECASE) for p in (file_exclude or [])]
         eligible: List[tuple[int, str, int]] = []
         skipped: List[tuple[int, str, int, str]] = []
         for i in range(files.num_files()):
@@ -349,6 +361,12 @@ class BitTorrentPlugin(ArchiverPlugin):
             file_size = files.file_size(i)
             file_ext = os.path.splitext(file_path.lower())[1]
             if file_ext not in video_extensions:
+                continue
+            if exclude_re and any(p.search(file_path) for p in exclude_re):
+                skipped.append((i, file_path, file_size, "matches file_exclude regex"))
+                continue
+            if include_re and not any(p.search(file_path) for p in include_re):
+                skipped.append((i, file_path, file_size, "does not match file_include regex"))
                 continue
             if file_size > max_video_size:
                 skipped.append((
@@ -1014,6 +1032,8 @@ class BitTorrentPlugin(ArchiverPlugin):
                 min_video_size,
                 effective_max_video_size,
                 mode=self._bt_config.select_mode,
+                file_include=self._bt_config.file_include,
+                file_exclude=self._bt_config.file_exclude,
             )
             all_video_files = [
                 (i, path, size)
@@ -2114,6 +2134,12 @@ class BitTorrentPlugin(ArchiverPlugin):
                         use_rmdown=source_config.get("use_rmdown", True),
                         infohash_pattern=source_config.get("infohash_pattern", r"【特徵全碼】：([A-Fa-f0-9]{40})"),
                         size_pattern=source_config.get("size_pattern", r"【影片大小】：([\d.]+)(GB|MB|KB)"),
+                        title_pattern=source_config.get("title_pattern", r"<title>(.+?)</title>"),
+                        # List = OR: kept if ANY title_include matches
+                        # (e.g. ["ABCD", "DCBA"]); dropped if ANY
+                        # title_exclude matches.
+                        title_include=list(source_config.get("title_include") or []),
+                        title_exclude=list(source_config.get("title_exclude") or []),
                     )
                     
                     source = ForumScraperSource(config=forum_config)
@@ -2143,6 +2169,8 @@ class BitTorrentPlugin(ArchiverPlugin):
             "min_video_size": self._bt_config.min_video_size,
             "max_video_size": self._bt_config.max_video_size,
             "select_mode": self._bt_config.select_mode,
+            "file_include": self._bt_config.file_include,
+            "file_exclude": self._bt_config.file_exclude,
             "sources": self._bt_config.sources,
             "enabled": self._bt_config.enabled,
             "max_download_time": self._bt_config.max_download_time,

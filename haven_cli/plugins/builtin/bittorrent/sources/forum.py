@@ -159,11 +159,28 @@ class ForumSourceConfig(SourceConfig):
     size_pattern: str = r"【影片大小】：([\d.]+)(GB|MB|KB)"
     use_rmdown: bool = True
     rmdown_url_template: str = "https://rmdown.com/link.php?hash={infohash}"
-    
+    # Regex filters (case-insensitive) applied to the thread title.
+    # Empty include = accept all; any exclude match rejects. Checked on
+    # the listing anchor text first, then the cleaned <title> — both
+    # before any rmdown fetch.
+    title_include: List[str] = field(default_factory=list)
+    title_exclude: List[str] = field(default_factory=list)
+
     def __post_init__(self) -> None:
         """Set default name if not provided."""
         if not self.name:
             self.name = f"forum_{self.domain}_{self.forum_id}"
+        # Compile now so a bad pattern fails at load, not mid-discovery.
+        self._title_include_re = [re.compile(p, re.IGNORECASE) for p in self.title_include]
+        self._title_exclude_re = [re.compile(p, re.IGNORECASE) for p in self.title_exclude]
+
+    def title_matches(self, title: str) -> bool:
+        """True if ``title`` passes the include/exclude regex filters."""
+        if getattr(self, "_title_include_re", []) and not any(
+            p.search(title or "") for p in self._title_include_re
+        ):
+            return False
+        return not any(p.search(title or "") for p in getattr(self, "_title_exclude_re", []))
 
 
 class ForumScraperSource(MagnetSource):
@@ -289,15 +306,28 @@ class ForumScraperSource(MagnetSource):
             print(f"Failed to fetch listing page: {listing_url}")
             return []
         
-        # Extract thread URLs
-        thread_urls = self._extract_thread_urls(context.raw_html)
-        
-        if not thread_urls:
+        # Extract thread URLs (with listing titles for pre-filtering)
+        thread_entries = self._extract_thread_entries(context.raw_html)
+
+        if not thread_entries:
             print("No thread URLs found on listing page")
             return []
-        
+
+        # Pre-filter on listing anchor text before fetching any thread.
+        if self._forum_config.title_include or self._forum_config.title_exclude:
+            kept = [
+                (u, t) for u, t in thread_entries
+                if self._forum_config.title_matches(t)
+            ]
+            print(
+                f"Title filter: {len(kept)}/{len(thread_entries)} threads pass "
+                f"(include={self._forum_config.title_include!r}, "
+                f"exclude={self._forum_config.title_exclude!r})"
+            )
+            thread_entries = kept
+
         # Limit to max_threads
-        thread_urls = thread_urls[:self._forum_config.max_threads]
+        thread_urls = [u for u, _ in thread_entries[: self._forum_config.max_threads]]
         
         print(f"Found {len(thread_urls)} threads, processing...")
         
@@ -313,29 +343,21 @@ class ForumScraperSource(MagnetSource):
         return all_magnets
     
     def _extract_thread_urls(self, html: str) -> List[str]:
-        """Extract thread URLs from forum listing page.
-        
-        Args:
-            html: HTML content of listing page
-            
-        Returns:
-            List of thread URLs
-        """
+        """Extract thread URLs from forum listing page."""
+        return [u for u, _ in self._extract_thread_entries(html)]
+
+    def _extract_thread_entries(self, html: str) -> List[tuple[str, str]]:
+        """(url, listing_title) pairs from the forum listing page."""
         from bs4 import BeautifulSoup
-        
+
         soup = BeautifulSoup(html, "html.parser")
-        urls = []
-        
-        # Find all thread links in the listing
-        # Pattern: /htm_data/YYMM/fid/threadid.html
+        entries: List[tuple[str, str]] = []
         for link in soup.select("tr.tr3.t_one.tac h3 a"):
             href = link.get("href", "")
             if href.startswith("/htm_data/") and href.endswith(".html"):
-                # Build full URL
                 full_url = f"https://{self._forum_config.domain}{href}"
-                urls.append(full_url)
-        
-        return urls
+                entries.append((full_url, link.get_text(" ", strip=True)))
+        return entries
     
     async def _process_thread(self, thread_url: str) -> List[MagnetLink]:
         """Process a single thread page to extract magnet links.
@@ -362,7 +384,13 @@ class ForumScraperSource(MagnetSource):
         
         # Clean up title (remove forum name, etc.)
         title = self._clean_title(title)
-        
+
+        # Authoritative title check on the cleaned <title> (the listing
+        # anchor text may be truncated) — before any rmdown fetch.
+        if not self._forum_config.title_matches(title):
+            print(f"Skipping thread (title filter): {title[:80]!r} {thread_url}")
+            return []
+
         # Extract size
         size = 0
         size_match = re.search(self._forum_config.size_pattern, context.raw_html)
