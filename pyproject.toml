@@ -72,7 +72,10 @@ blockchain = [
     "web3==7.13.0",
 ]
 icp = [
-    "vetkd_py==0.1.0",
+    # Built from the in-repo Rust crate (vetkd_py/); the bare name
+    # "vetkd_py==0.1.0" resolved to nothing installable, leaving the
+    # native module missing and CID encryption/download unwrap broken.
+    "vetkd_py @ git+https://github.com/Haven-hvn/haven-cli@main#subdirectory=vetkd_py",
     "icp-py-core==2.3.1",
 ]
 all = [

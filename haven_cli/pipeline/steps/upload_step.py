@@ -739,10 +739,16 @@ class UploadStep(ConditionalStep):
                     cid_encryption_metadata = CidEncryptionMetadata(gate=cid_gate)
                     logger.info(f"CID encrypted for Arkiv sync")
                 except Exception as e:
-                    # Log but don't fail: the CID is already persisted
+                    # Don't fail the pipeline: the CID is already persisted
                     # above, and Arkiv sync proceeds without an encrypted
-                    # CID rather than stranding a completed upload.
-                    logger.warning(f"Failed to encrypt CID for Arkiv sync: {e}")
+                    # CID rather than stranding a completed upload. But
+                    # the operator explicitly opted in, so be LOUD — a
+                    # quiet warning here previously hid a permanently
+                    # broken vetkd_py binding on every upload.
+                    logger.error(
+                        f"Failed to encrypt CID for Arkiv sync (opted in): {e}",
+                        exc_info=True,
+                    )
 
             # Store CID encryption metadata for Arkiv sync
             if cid_encryption_metadata:
