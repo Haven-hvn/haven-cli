@@ -66,9 +66,23 @@ import {
   shouldPackSingleBlock,
 } from './single-block-car.ts';
 
-// Import pino Logger type
-import type { Logger } from 'npm:pino@^10.0.0';
-import { ethers } from 'npm:ethers@^6.0.0';
+import { copyFile, mkdir, stat, unlink } from 'node:fs/promises';
+import process from 'node:process';
+import { ethers } from 'ethers';
+
+/** Minimal pino-compatible Logger shape expected by filecoin-pin. */
+export interface Logger {
+  level: string;
+  info: (msg: unknown, ...args: unknown[]) => void;
+  warn: (msg: unknown, ...args: unknown[]) => void;
+  error: (msg: unknown, ...args: unknown[]) => void;
+  debug: (msg: unknown, ...args: unknown[]) => void;
+  fatal: (msg: unknown, ...args: unknown[]) => void;
+  trace: (msg: unknown, ...args: unknown[]) => void;
+  silent: (msg: unknown, ...args: unknown[]) => void;
+  child?: (bindings: Record<string, unknown>) => Logger;
+  msgPrefix?: string;
+}
 
 // ============================================================================
 // Custom Error Types
@@ -186,24 +200,6 @@ function extractBalanceFromError(error: unknown): { available: bigint; required:
   return null;
 }
 
-// Deno type declaration
-declare const Deno: {
-  env: {
-    get(key: string): string | undefined;
-  };
-  readFile(path: string): Promise<Uint8Array>;
-  writeFile(path: string, data: Uint8Array): Promise<void>;
-  // B9: used when a caller requests a specific CAR output path.
-  copyFile(src: string, dest: string): Promise<void>;
-  stat(path: string): Promise<{ size: number; isFile: boolean }>;
-  stdin: {
-    readable: ReadableStream<Uint8Array>;
-  };
-  exit(code?: number): never;
-  remove(path: string): Promise<void>;
-  mkdir(path: string, options?: { recursive?: boolean }): Promise<void>;
-};
-
 // Filecoin upload size limits
 const MAX_UPLOAD_SIZE = 1_065_353_216; // ~1 GiB (hard limit from Synapse SDK)
 const MIN_UPLOAD_SIZE = 127; // Minimum size for PieceCIDv2 calculation
@@ -289,11 +285,11 @@ export function createSynapseWrapper(): SynapseWrapper {
 // Logger factory for filecoin-pin
 function createLogger(): Logger {
   // Check for debug mode via environment variables
-  const isDebug = Deno.env.get('DEBUG') === '1' || 
-                  Deno.env.get('LOG_LEVEL')?.toLowerCase() === 'debug';
+  const isDebug = process.env.DEBUG === '1' ||
+                  process.env.LOG_LEVEL?.toLowerCase() === 'debug';
   
-  return {
-    level: isDebug ? 'debug' : 'info' as const,
+  const logger: Logger = {
+    level: isDebug ? 'debug' : 'info',
     info: (msg: unknown, ...args: unknown[]) => {
       console.error('[Synapse]', msg, ...args);
     },
@@ -305,7 +301,7 @@ function createLogger(): Logger {
     },
     debug: (msg: unknown, ...args: unknown[]) => {
       if (isDebug) {
-        // NOTE: Deno's console.debug/console.info write to *stdout*, which is
+        // NOTE: Node's console.debug/console.info write to *stdout*, which is
         // the JSON-RPC channel to the Python bridge. Emitting logs there
         // corrupts the stream (the bridge sees non-JSON lines) and, at high
         // volume, can stall the upload. All logs must go to stderr.
@@ -320,11 +316,13 @@ function createLogger(): Logger {
         console.error('[Synapse]', msg, ...args);
       }
     },
-    silent: (msg: unknown, ...args: unknown[]) => {
+    silent: (_msg: unknown, ..._args: unknown[]) => {
       // Silent - no output
     },
+    child: () => logger,
     msgPrefix: '[Synapse]',
-  } as unknown as Logger;
+  };
+  return logger;
 }
 
 /**
@@ -335,7 +333,7 @@ const DEFAULT_DOWNLOAD_TIMEOUT_MS = 3_600_000;
 
 /** New Haven uploads use Filecoin Beam (CDN). Set HAVEN_FILECOIN_WITH_CDN=false to disable. */
 export function filecoinWithCdnEnabled(): boolean {
-  const raw = (Deno.env.get('HAVEN_FILECOIN_WITH_CDN') ?? 'true').trim().toLowerCase();
+  const raw = (process.env.HAVEN_FILECOIN_WITH_CDN ?? 'true').trim().toLowerCase();
   return raw !== 'false' && raw !== '0' && raw !== 'no';
 }
 
@@ -378,7 +376,7 @@ export function buildStorageFundingOptions(
 export const DEFAULT_SYNAPSE_COPIES = 1;
 
 export function synapseCopies(): number {
-  const raw = (Deno.env.get('HAVEN_SYNAPSE_COPIES') ?? '').trim();
+  const raw = (process.env.HAVEN_SYNAPSE_COPIES ?? '').trim();
   const parsed = Number(raw);
   return raw !== '' && Number.isFinite(parsed) && parsed > 0
     ? Math.floor(parsed)
@@ -386,7 +384,7 @@ export function synapseCopies(): number {
 }
 
 export function synapseMinCopies(): number {
-  const raw = (Deno.env.get('HAVEN_SYNAPSE_MIN_COPIES') ?? '').trim();
+  const raw = (process.env.HAVEN_SYNAPSE_MIN_COPIES ?? '').trim();
   const parsed = Number(raw);
   return raw !== '' && Number.isFinite(parsed) && parsed > 0
     ? Math.floor(parsed)
@@ -406,17 +404,17 @@ export function parseProviderIds(
 
 /** Pinned provider IDs from HAVEN_SYNAPSE_PROVIDER_IDS; empty = reputation pick. */
 export function synapseProviderIds(): bigint[] {
-  return parseProviderIds(Deno.env.get('HAVEN_SYNAPSE_PROVIDER_IDS') ?? '');
+  return parseProviderIds(process.env.HAVEN_SYNAPSE_PROVIDER_IDS ?? '');
 }
 
 /** Excluded provider IDs from HAVEN_SYNAPSE_EXCLUDE_PROVIDER_IDS. */
 export function synapseExcludeProviderIds(): bigint[] {
-  return parseProviderIds(Deno.env.get('HAVEN_SYNAPSE_EXCLUDE_PROVIDER_IDS') ?? '');
+  return parseProviderIds(process.env.HAVEN_SYNAPSE_EXCLUDE_PROVIDER_IDS ?? '');
 }
 
 /** Dedicated temp-CAR dir from HAVEN_CAR_TEMP_DIR; undefined = OS tmpdir. */
 export function carTempDir(): string | undefined {
-  const raw = (Deno.env.get('HAVEN_CAR_TEMP_DIR') ?? '').trim();
+  const raw = (process.env.HAVEN_CAR_TEMP_DIR ?? '').trim();
   return raw !== '' ? raw : undefined;
 }
 
@@ -424,12 +422,12 @@ async function carCreateOptions(logger: Logger): Promise<CreateCarOptions> {
   const tempDir = carTempDir();
   if (tempDir) {
     try {
-      await Deno.mkdir(tempDir, { recursive: true });
+      await mkdir(tempDir, { recursive: true });
     } catch {
       // Builder will surface a real error if the dir is unusable.
     }
   }
-  return { logger, ...(tempDir ? { tempDir } : {}) };
+  return { logger: logger as never, ...(tempDir ? { tempDir } : {}) };
 }
 
 export interface ExistingDataSetInfo {
@@ -667,9 +665,9 @@ class SynapseWrapperImpl implements SynapseWrapper {
     const endpoint = connectParams.endpoint ?? defaultRpcUrl;
     
     // Authentication: HAVEN_PRIVATE_KEY required for blockchain-based auth
-    const privateKey = (params.privateKey as string) ?? Deno.env.get('HAVEN_PRIVATE_KEY') ?? '';
+    const privateKey = (params.privateKey as string) ?? process.env.HAVEN_PRIVATE_KEY ?? '';
     // HAVEN_FILECOIN_RPC_URL is set by the Python bridge based on network configuration
-    const rpcUrl = (params.rpcUrl as string) ?? Deno.env.get('HAVEN_FILECOIN_RPC_URL') ?? Deno.env.get('FILECOIN_RPC_URL') ?? defaultRpcUrl;
+    const rpcUrl = (params.rpcUrl as string) ?? process.env.HAVEN_FILECOIN_RPC_URL ?? process.env.FILECOIN_RPC_URL ?? defaultRpcUrl;
     
     if (params.debug) {
       console.error(`[synapse-wrapper] Network mode: ${networkMode}, using RPC: ${rpcUrl}`);
@@ -829,7 +827,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
       return this._synapse;
     }
 
-    const key = privateKey ?? this._privateKey ?? Deno.env.get('HAVEN_PRIVATE_KEY') ?? '';
+    const key = privateKey ?? this._privateKey ?? process.env.HAVEN_PRIVATE_KEY ?? '';
     if (!key) {
       throw new Error('HAVEN_PRIVATE_KEY is required for Synapse retrieval');
     }
@@ -838,8 +836,8 @@ class SynapseWrapperImpl implements SynapseWrapper {
     const resolvedRpcUrl =
       rpcUrl ??
       this._rpcUrl ??
-      Deno.env.get('HAVEN_FILECOIN_RPC_URL') ??
-      Deno.env.get('FILECOIN_RPC_URL') ??
+      process.env.HAVEN_FILECOIN_RPC_URL ??
+      process.env.FILECOIN_RPC_URL ??
       'wss://api.calibration.node.glif.io/rpc/v1';
 
     const synapse = await initSynapse(
@@ -848,7 +846,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
         rpcUrl: resolvedRpcUrl,
         withCDN: filecoinWithCdnEnabled(),
       },
-      this._logger
+      this._logger as never
     );
     this._synapse = synapse;
     return synapse;
@@ -947,7 +945,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
       },
       dispose: async () => {
         try {
-          await unixfsCarBuilder.cleanup(carBuildResult.carPath, this._logger);
+          await unixfsCarBuilder.cleanup(carBuildResult.carPath, this._logger as never);
         } catch (e) {
           console.error(`[synapse-wrapper] temp CAR disposal failed for ${carBuildResult.carPath}: ${String(e)}`);
         }
@@ -978,7 +976,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
       rootCid: carBuildResult.rootCid.toString(),
       dispose: async () => {
         try {
-          await unixfsCarBuilder.cleanup(carBuildResult.carPath, this._logger);
+          await unixfsCarBuilder.cleanup(carBuildResult.carPath, this._logger as never);
         } catch (e) {
           console.error(`[synapse-wrapper] temp CAR disposal failed for ${carBuildResult.carPath}: ${String(e)}`);
         }
@@ -1008,7 +1006,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
     // Check file exists and get size
     let fileStat;
     try {
-      fileStat = await Deno.stat(filePath);
+      fileStat = await stat(filePath);
     } catch (error) {
       throw new Error(`Cannot read file: ${filePath} - ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -1029,9 +1027,9 @@ class SynapseWrapperImpl implements SynapseWrapper {
     });
 
     // Initialize Synapse SDK
-    const privateKey = uploadParams.privateKey ?? this._privateKey ?? Deno.env.get('HAVEN_PRIVATE_KEY');
+    const privateKey = uploadParams.privateKey ?? this._privateKey ?? process.env.HAVEN_PRIVATE_KEY;
     // HAVEN_FILECOIN_RPC_URL is set by the Python bridge based on network configuration
-    const rpcUrl = uploadParams.rpcUrl ?? this._rpcUrl ?? Deno.env.get('HAVEN_FILECOIN_RPC_URL') ?? Deno.env.get('FILECOIN_RPC_URL') ?? 'wss://api.calibration.node.glif.io/rpc/v1';
+    const rpcUrl = uploadParams.rpcUrl ?? this._rpcUrl ?? process.env.HAVEN_FILECOIN_RPC_URL ?? process.env.FILECOIN_RPC_URL ?? 'wss://api.calibration.node.glif.io/rpc/v1';
 
     if (!privateKey) {
       throw new Error('Private key is required for Filecoin upload. Set HAVEN_PRIVATE_KEY environment variable or provide in params.');
@@ -1054,7 +1052,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
           rpcUrl,
           withCDN: filecoinWithCdnEnabled(),
         },
-        this._logger,
+        this._logger as never,
       );
       this._synapse = synapse;
 
@@ -1271,8 +1269,8 @@ class SynapseWrapperImpl implements SynapseWrapper {
       }
 
       const copies = uploadResult.copies ?? [];
-      // CopyResult has no index signature; go through `unknown` so deno
-      // check accepts the Record cast (B9).
+      // CopyResult has no index signature; go through `unknown` so TypeScript
+      // accepts the Record cast (B9).
       const primaryCopy = copies[0] as unknown as Record<string, unknown> | undefined;
       const dataSetId = String(primaryCopy?.dataSetId ?? '');
       const serviceProvider = String(
@@ -1456,7 +1454,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
         // advertise on IPNI, which fails post-upload verification.
         const pinnedProviders = providerIdsOverride ?? synapseProviderIds();
         const uploadPromise = executeUpload(synapse, stream, rootCid, {
-          logger: this._logger,
+          logger: this._logger as never,
           contextId: filePath.split('/').pop() || 'upload',
           ...(reuseDataSetIds != null && reuseDataSetIds.length > 0
             ? { dataSetIds: reuseDataSetIds }
@@ -1798,7 +1796,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
 
     // Check file exists
     try {
-      await Deno.stat(filePath);
+      await stat(filePath);
     } catch (error) {
       throw new Error(`Cannot read file: ${filePath} - ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -1924,7 +1922,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
       // PieceCID validation errors surface when the stream ends, after some
       // or all bytes were written. Discard the untrusted file and rethrow.
       try {
-        await Deno.remove(outputPath);
+        await unlink(outputPath);
       } catch {
         // Best effort: the validation error is the useful one.
       }
@@ -1999,7 +1997,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
     // Check file exists
     let fileStat;
     try {
-      fileStat = await Deno.stat(filePath);
+      fileStat = await stat(filePath);
     } catch (error) {
       throw new Error(`Cannot read file: ${filePath} - ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -2013,7 +2011,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
 
       // If outputPath is specified, copy the CAR file there
       if (outputPath && outputPath !== carBuildResult.carPath) {
-        await Deno.copyFile(carBuildResult.carPath, outputPath);
+        await copyFile(carBuildResult.carPath, outputPath);
         const carSize = await carFileByteLength(outputPath);
 
         // Clean up the original CAR file

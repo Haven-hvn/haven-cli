@@ -278,7 +278,7 @@ async def test_js_runtime():
         logger.info(f"Discovered JS runtime: {runtime}")
         
         if not runtime:
-            raise Exception("No JavaScript runtime found (need deno, node, or bun)")
+            raise Exception("No JavaScript runtime found (need Node.js >= 22.6.0)")
         
         # Test bridge manager (async)
         bridge = await get_bridge()

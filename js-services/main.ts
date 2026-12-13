@@ -13,6 +13,7 @@ import { writeRpc } from './stdout-guard.ts';
 import { installBrowserShim } from './browser-shim.ts';
 installBrowserShim();
 
+import process from 'node:process';
 import type {
   JSONRPCRequest,
   JSONRPCResponse,
@@ -174,7 +175,7 @@ const methods: MethodRegistry = {
       await synapseWrapper.disconnect();
     }
     // Exit after a short delay to allow response to be sent
-    setTimeout(() => Deno.exit(0), 100);
+    setTimeout(() => process.exit(0), 100);
     return { status: 'shutting_down' };
   },
 
@@ -374,47 +375,42 @@ async function main(): Promise<void> {
 
   // Read from stdin line by line
   const decoder = new TextDecoder();
-  const reader = Deno.stdin.readable.getReader();
   let buffer = '';
 
-  try {
-    while (!isShuttingDown) {
-      const { value, done } = await reader.read();
-      if (done) break;
+  for await (const chunk of process.stdin) {
+    if (isShuttingDown) break;
 
-      buffer += decoder.decode(value, { stream: true });
+    const bytes = typeof chunk === 'string' ? new TextEncoder().encode(chunk) : chunk;
+    buffer += decoder.decode(bytes, { stream: true });
 
-      // Process complete lines
-      let newlineIndex: number;
-      while ((newlineIndex = buffer.indexOf('\n')) !== -1) {
-        const line = buffer.slice(0, newlineIndex).trim();
-        buffer = buffer.slice(newlineIndex + 1);
+    // Process complete lines
+    let newlineIndex: number;
+    while ((newlineIndex = buffer.indexOf('\n')) !== -1) {
+      const line = buffer.slice(0, newlineIndex).trim();
+      buffer = buffer.slice(newlineIndex + 1);
 
-        if (!line) continue;
+      if (!line) continue;
 
-        let requestId: string | number | null = null;
-        try {
-          const request = JSON.parse(line) as JSONRPCRequest;
-          requestId = request.id ?? null;
-          await handleRequest(request);
-        } catch (parseError) {
-          // Send parse error response. Use the parsed request id when we have
-          // one (e.g. a handler threw after the request was parsed) so the
-          // Python bridge can match the error to its pending future instead of
-          // waiting forever for a response with id=null.
-          sendResponse(
-            createErrorResponse(
-              requestId,
-              ErrorCodes.PARSE_ERROR,
-              'Parse error',
-              parseError instanceof Error ? parseError.message : String(parseError)
-            )
-          );
-        }
+      let requestId: string | number | null = null;
+      try {
+        const request = JSON.parse(line) as JSONRPCRequest;
+        requestId = request.id ?? null;
+        await handleRequest(request);
+      } catch (parseError) {
+        // Send parse error response. Use the parsed request id when we have
+        // one (e.g. a handler threw after the request was parsed) so the
+        // Python bridge can match the error to its pending future instead of
+        // waiting forever for a response with id=null.
+        sendResponse(
+          createErrorResponse(
+            requestId,
+            ErrorCodes.PARSE_ERROR,
+            'Parse error',
+            parseError instanceof Error ? parseError.message : String(parseError)
+          )
+        );
       }
     }
-  } finally {
-    reader.releaseLock();
   }
 }
 
@@ -423,16 +419,16 @@ async function main(): Promise<void> {
 // ============================================================================
 
 // Handle uncaught errors
-globalThis.addEventListener('error', (event) => {
-  console.error('[haven-js] Uncaught error:', event.error);
+process.on('uncaughtException', (error) => {
+  console.error('[haven-js] Uncaught error:', error);
 });
 
-globalThis.addEventListener('unhandledrejection', (event) => {
-  console.error('[haven-js] Unhandled rejection:', event.reason);
+process.on('unhandledRejection', (reason) => {
+  console.error('[haven-js] Unhandled rejection:', reason);
 });
 
 // Start the main loop
 main().catch((error) => {
   console.error('[haven-js] Fatal error:', error);
-  Deno.exit(1);
+  process.exit(1);
 });

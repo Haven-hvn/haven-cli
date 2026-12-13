@@ -87,7 +87,7 @@ For detailed format documentation, see [Arkiv Data Format](docs/ARKIV_FORMAT.md)
 
 - Python ==3.14.* (Python 3.14 required)
 - FFmpeg (for video processing)
-- Deno 1.40+ (for JS runtime)
+- Node.js 22.6+ (for JS runtime; run `npm ci` in `js-services/`)
 - yt-dlp (for YouTube plugin)
 
 ## Installation
@@ -162,7 +162,7 @@ sync_enabled = true
 enabled = true
 
 [js_runtime]
-runtime = "deno"
+runtime = "node"
 ```
 
 See [Configuration Reference](docs/configuration.md) for all options.

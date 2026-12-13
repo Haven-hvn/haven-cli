@@ -3,22 +3,53 @@
  * so readiness / payment checks use a definitive byte length.
  */
 
+import { createReadStream } from 'node:fs';
+import { open, stat, type FileHandle } from 'node:fs/promises';
+import { Readable } from 'node:stream';
+
 export async function carFileByteLength(carPath: string): Promise<number> {
-  const st = await Deno.stat(carPath);
+  const st = await stat(carPath);
   return st.size;
 }
 
+export interface CarStreamHandle {
+  close(): void;
+}
+
 export async function openCarReadableStream(carPath: string): Promise<{
-  handle: Deno.FsFile;
+  handle: CarStreamHandle;
   stream: ReadableStream<Uint8Array>;
 }> {
-  const handle = await Deno.open(carPath, { read: true });
-  return { handle, stream: handle.readable };
+  // Verify the file exists up front so missing paths reject immediately
+  // (matching the previous Deno.open() behavior rather than deferring ENOENT
+  // to the first stream read).
+  await stat(carPath);
+  const nodeStream = createReadStream(carPath);
+  const stream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
+  return {
+    handle: {
+      close: () => {
+        nodeStream.destroy();
+      },
+    },
+    stream,
+  };
 }
 
 export interface StreamToFileProgress {
   bytesDownloaded: number;
   totalBytes: number;
+}
+
+async function writeAllToHandle(file: FileHandle, bytes: Uint8Array): Promise<void> {
+  let offset = 0;
+  while (offset < bytes.byteLength) {
+    const { bytesWritten } = await file.write(bytes, offset, bytes.byteLength - offset);
+    if (bytesWritten <= 0) {
+      throw new Error('Failed to write bytes to output file');
+    }
+    offset += bytesWritten;
+  }
 }
 
 /**
@@ -39,7 +70,7 @@ export async function streamReadableToFile(
 ): Promise<number> {
   const deadline = Date.now() + options.timeoutMs;
 
-  const file = await Deno.open(outputPath, { write: true, create: true, truncate: true });
+  const file = await open(outputPath, 'w');
   const reader = stream.getReader();
   let bytesDownloaded = 0;
 
@@ -54,7 +85,7 @@ export async function streamReadableToFile(
         break;
       }
 
-      await file.write(value);
+      await writeAllToHandle(file, value);
       bytesDownloaded += value.length;
       options.onProgress?.({ bytesDownloaded, totalBytes: options.totalBytes ?? 0 });
     }
@@ -73,7 +104,7 @@ export async function streamReadableToFile(
     } catch {
       /* ignore */
     }
-    file.close();
+    await file.close().catch(() => {});
   }
 
   return bytesDownloaded;

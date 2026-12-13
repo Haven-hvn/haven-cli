@@ -169,7 +169,7 @@ class YouTubePlugin(ArchiverPlugin):
         """Initialize the plugin.
         
         Verifies that yt-dlp is installed and detects available JavaScript
-        runtimes (Deno or Node.js) for enhanced download capabilities.
+        runtimes (Node.js) for enhanced download capabilities.
         
         Raises:
             RuntimeError: If yt-dlp is not installed
@@ -197,7 +197,7 @@ class YouTubePlugin(ArchiverPlugin):
             logger.info(f"JavaScript runtime detected: {self._js_runtime_type}")
         else:
             logger.warning(
-                "No JavaScript runtime (Deno/Node.js) detected. "
+                "No JavaScript runtime (Node.js) detected. "
                 "Some videos may fail to download."
             )
         
@@ -425,7 +425,7 @@ class YouTubePlugin(ArchiverPlugin):
         self._yt_config = YouTubeConfig.from_dict(self._config)
     
     def _detect_js_runtime(self) -> Tuple[Optional[str], Optional[str]]:
-        """Detect available JavaScript runtime (Deno or Node.js).
+        """Detect available JavaScript runtime (Node.js preferred, Deno fallback).
         
         JavaScript runtime is required by yt-dlp for decrypting YouTube's
         signature ciphers and accessing premium formats.
@@ -433,20 +433,7 @@ class YouTubePlugin(ArchiverPlugin):
         Returns:
             Tuple of (runtime_type, path) or (None, None) if not found
         """
-        # Check Deno first (smaller, faster)
-        try:
-            result = subprocess.run(
-                ["deno", "--version"],
-                capture_output=True,
-                text=True,
-                timeout=5
-            )
-            if result.returncode == 0:
-                return ("deno", "deno")
-        except (FileNotFoundError, subprocess.TimeoutExpired, Exception):
-            pass
-        
-        # Check Node.js as fallback
+        # Check Node.js first (primary Haven JS runtime)
         try:
             result = subprocess.run(
                 ["node", "--version"],
@@ -456,6 +443,19 @@ class YouTubePlugin(ArchiverPlugin):
             )
             if result.returncode == 0:
                 return ("nodejs", "node")
+        except (FileNotFoundError, subprocess.TimeoutExpired, Exception):
+            pass
+
+        # Fallback to Deno if present for yt-dlp
+        try:
+            result = subprocess.run(
+                ["deno", "--version"],
+                capture_output=True,
+                text=True,
+                timeout=5
+            )
+            if result.returncode == 0:
+                return ("deno", "deno")
         except (FileNotFoundError, subprocess.TimeoutExpired, Exception):
             pass
         

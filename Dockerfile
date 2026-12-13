@@ -15,15 +15,27 @@ FROM python:3.14-slim
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 
-# Install system dependencies
+# Install system dependencies + Node.js 22 LTS (required by js-services)
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
     gcc \
+    gnupg \
     libpq-dev \
     libffi-dev \
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
 # Set working directory
 WORKDIR /app
+
+# Install JS service dependencies first for better layer caching
+COPY js-services/package.json js-services/package-lock.json ./js-services/
+RUN npm --prefix js-services ci --omit=dev
+
+# Copy JS services source
+COPY js-services/ ./js-services/
 
 # Copy requirements first for better caching
 COPY pyproject.toml README.md ./

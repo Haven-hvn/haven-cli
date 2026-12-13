@@ -1,8 +1,7 @@
-"""Regression tests for B7 (daemon auto-recovery / audible failure).
+"""Regression tests for B7 (daemon auto-recovery / audible failure) and Node-only runtime.
 
 Covers:
-  * Deno-only JS runtime discovery (no tsx/ts-node/Node/Bun fallback that
-    produced ERR_UNSUPPORTED_ESM_URL_SCHEME).
+  * Node.js-only JS runtime discovery (Deno/Bun rejected; Node >= 22.6 enforced).
   * Immediate bridge-death detection + restart callback wiring.
   * Unbuffered logging helper is importable and idempotent.
 """
@@ -18,39 +17,45 @@ from haven_cli.js_runtime.bridge import JSRuntimeBridge, RuntimeState
 from haven_cli.js_runtime.manager import JSBridgeManager
 
 
-class TestDenoOnlyRuntime:
-    """The JS services are Deno-only; other runtimes must be rejected."""
+class TestNodeOnlyRuntime:
+    """The JS services run on Node.js (>= 22.6); Deno/Bun must be rejected."""
 
-    def test_deno_args(self):
+    def test_node_args(self):
         args = discovery.get_runtime_args(
-            "/usr/local/bin/deno", Path("js-services/main.ts"), debug=False
+            "/usr/local/bin/node", Path("js-services/main.ts"), debug=False
         )
-        assert args[0] == "/usr/local/bin/deno"
-        assert args[1] == "run"
-        assert "--allow-net" in args
+        assert args[0] == "/usr/local/bin/node"
+        assert "--experimental-strip-types" in args
         assert str(args[-1]).endswith("main.ts")
 
-    def test_deno_debug_inspect(self):
+    def test_node_debug_inspect(self):
         args = discovery.get_runtime_args(
-            "/usr/local/bin/deno", Path("js-services/main.ts"), debug=True
+            "/usr/local/bin/node", Path("js-services/main.ts"), debug=True
         )
         # Debug mode enables the inspector on an ephemeral port (--inspect=0)
         # so a bridge restart can't collide with a lingering socket.
         assert any(a == "--inspect" or a.startswith("--inspect=") for a in args)
 
-    @pytest.mark.parametrize("exe", ["/usr/bin/node", "/usr/bin/nodejs", "/usr/bin/bun"])
-    def test_non_deno_rejected(self, exe):
+    @pytest.mark.parametrize("exe", ["/usr/local/bin/deno", "/usr/bin/bun", "/usr/bin/tsx"])
+    def test_non_node_rejected(self, exe):
         with pytest.raises(RuntimeError) as exc:
             discovery.get_runtime_args(exe, Path("js-services/main.ts"), False)
-        assert "Deno" in str(exc.value)
+        assert "Node.js" in str(exc.value)
 
-    def test_preference_is_deno_only(self):
-        assert discovery.RUNTIME_PREFERENCE == [discovery.RuntimeType.DENO]
+    def test_preference_is_node_only(self):
+        assert discovery.RUNTIME_PREFERENCE == [discovery.RuntimeType.NODE]
 
-    def test_discover_runtime_sync_returns_deno(self):
-        # The CI/dev environment ships Deno; discovery must resolve it.
+    def test_node_version_check(self):
+        assert discovery.is_supported_node_version("22.6.0") is True
+        assert discovery.is_supported_node_version("v22.14.0") is True
+        assert discovery.is_supported_node_version("24.0.0") is True
+        assert discovery.is_supported_node_version("22.5.9") is False
+        assert discovery.is_supported_node_version("20.18.0") is False
+
+    def test_discover_runtime_sync_returns_node(self):
+        # The CI/dev environment ships Node.js >= 22.6; discovery must resolve it.
         exe = discovery.discover_runtime_sync()
-        assert "deno" in Path(exe).name.lower()
+        assert Path(exe).stem.lower() in ("node", "nodejs")
 
 
 class TestBridgeDeathDetection:
@@ -140,7 +145,7 @@ class TestManagerWiresDeathCallback:
     async def test_create_bridge_registers_callback(self):
         JSBridgeManager.reset_instance()
         mgr = JSBridgeManager.get_instance()
-        # Avoid spawning a real Deno process: patch JSRuntimeBridge.start.
+        # Avoid spawning a real Node.js process: patch JSRuntimeBridge.start.
         with pytest.MonkeyPatch.context() as mp:
             async def fake_start(self):
                 self._state = RuntimeState.READY

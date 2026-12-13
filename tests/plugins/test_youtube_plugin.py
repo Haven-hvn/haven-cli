@@ -448,26 +448,26 @@ class TestYouTubePlugin:
     
     def test_detect_js_runtime(self, plugin):
         """Test JavaScript runtime detection."""
-        # Test Deno detection
+        # Test Node.js detection (preferred)
         with patch("subprocess.run") as mock_run:
             mock_run.return_value = Mock(returncode=0)
             runtime_type, runtime_path = plugin._detect_js_runtime()
-            assert runtime_type == "deno"
-            assert runtime_path == "deno"
+            assert runtime_type == "nodejs"
+            assert runtime_path == "node"
         
-        # Test Node.js fallback
+        # Test Deno fallback
         with patch("subprocess.run") as mock_run:
             def side_effect(cmd, **kwargs):
-                if cmd[0] == "deno":
+                if cmd[0] == "node":
                     return Mock(returncode=1)
-                elif cmd[0] == "node":
+                elif cmd[0] == "deno":
                     return Mock(returncode=0)
                 return Mock(returncode=1)
             
             mock_run.side_effect = side_effect
             runtime_type, runtime_path = plugin._detect_js_runtime()
-            assert runtime_type == "nodejs"
-            assert runtime_path == "node"
+            assert runtime_type == "deno"
+            assert runtime_path == "deno"
         
         # Test no runtime available
         with patch("subprocess.run") as mock_run:

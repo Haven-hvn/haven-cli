@@ -6,11 +6,11 @@
  * raw-leaf UnixFS file has exactly this root). Weaker oracles (manual CAR
  * framing parse, independent SHA-256) cover the byte layout.
  */
-import {
-  assert,
-  assertEquals,
-  assertRejects,
-} from 'https://deno.land/std@0.200.0/testing/asserts.ts';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, stat, truncate, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
 import { createUnixfsCarBuilder } from 'filecoin-pin/core/unixfs';
 import {
   buildSingleBlockCar,
@@ -53,22 +53,22 @@ function decodeVarint(buf: Uint8Array, offset: number): { value: number; size: n
   return { value, size };
 }
 
-Deno.test('encodeVarint matches known vectors', () => {
-  assertEquals([...encodeVarint(0)], [0x00]);
-  assertEquals([...encodeVarint(1)], [0x01]);
-  assertEquals([...encodeVarint(127)], [0x7f]);
-  assertEquals([...encodeVarint(128)], [0x80, 0x01]);
-  assertEquals([...encodeVarint(300)], [0xac, 0x02]);
+test('encodeVarint matches known vectors', () => {
+  assert.deepEqual([...encodeVarint(0)], [0x00]);
+  assert.deepEqual([...encodeVarint(1)], [0x01]);
+  assert.deepEqual([...encodeVarint(127)], [0x7f]);
+  assert.deepEqual([...encodeVarint(128)], [0x80, 0x01]);
+  assert.deepEqual([...encodeVarint(300)], [0xac, 0x02]);
 });
 
-Deno.test('sha256Reference matches FIPS 180-4 vector', () => {
+test('sha256Reference matches FIPS 180-4 vector', () => {
   const got = [...sha256Reference(new TextEncoder().encode('abc'))]
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
-  assertEquals(got, 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+  assert.equal(got, 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
 });
 
-Deno.test('packSingleBlockCar emits one raw block that round-trips', async () => {
+test('packSingleBlockCar emits one raw block that round-trips', async () => {
   const data = new Uint8Array(100_000);
   fillPseudoRandom(data, 0x12345678);
   const { carBytes, rootCid } = await packSingleBlockCar(data);
@@ -81,99 +81,99 @@ Deno.test('packSingleBlockCar emits one raw block that round-trips', async () =>
   off += headerLen.value;
   // dag-cbor {roots: [tag42 bytes(37) 0x00 <cid>], version: 1}: CID sits at
   // header[12 .. 12+37): 12-byte prefix then 0x00 0x01 0x55 0x12 0x20 + digest.
-  assertEquals(header[0], 0xa2);
+  assert.equal(header[0], 0xa2);
   const cidBytes = header.slice(12, 12 + 37);
-  assertEquals([...cidBytes.slice(0, 5)], [0x00, 0x01, 0x55, 0x12, 0x20]);
+  assert.deepEqual([...cidBytes.slice(0, 5)], [0x00, 0x01, 0x55, 0x12, 0x20]);
 
   // Single block frame, then EOF.
   const blockLen = decodeVarint(carBytes, off);
   off += blockLen.size;
-  assertEquals(blockLen.value, 36 + data.length);
-  assertEquals(carBytes.slice(off, off + 36), cidBytes.slice(1));
+  assert.equal(blockLen.value, 36 + data.length);
+  assert.deepEqual(carBytes.slice(off, off + 36), cidBytes.slice(1));
   off += 36;
-  assertEquals(carBytes.slice(off, off + data.length), data);
+  assert.deepEqual(carBytes.slice(off, off + data.length), data);
   off += data.length;
-  assertEquals(off, carBytes.length, 'CAR must contain exactly one block');
+  assert.equal(off, carBytes.length, 'CAR must contain exactly one block');
 
   // Root CID recomputed independently of crypto.subtle.
   const digest = sha256Reference(data);
-  assertEquals(cidBytes.slice(5), digest);
+  assert.deepEqual(cidBytes.slice(5), digest);
   assert(rootCid.startsWith('bafk'), `raw root CID expected, got ${rootCid}`);
 });
 
-Deno.test('single-block root matches UnixFS builder root for sub-chunk file', async () => {
+test('single-block root matches UnixFS builder root for sub-chunk file', async () => {
   // Under the 1 MiB profile chunk size the reference builder emits a single
   // raw-leaf chunk, so its root must equal ours exactly.
-  const dir = await Deno.makeTempDir();
+  const dir = await mkdtemp(join(tmpdir(), 'haven-sbcar-test-'));
   try {
-    const path = `${dir}/small.bin`;
+    const path = join(dir, 'small.bin');
     const data = new Uint8Array(300_000);
     fillPseudoRandom(data, 0xdeadbeef);
-    await Deno.writeFile(path, data);
+    await writeFile(path, data);
 
     const { rootCid } = await packSingleBlockCar(data);
 
     const builder = createUnixfsCarBuilder();
     const built = await builder.buildCar(path);
     try {
-      assertEquals(rootCid, built.rootCid, 'roots must match the reference builder');
+      assert.equal(rootCid, built.rootCid.toString(), 'roots must match the reference builder');
     } finally {
       await builder.cleanup(built.carPath).catch(() => {});
     }
   } finally {
-    await Deno.remove(dir, { recursive: true });
+    await rm(dir, { recursive: true, force: true });
   }
 });
 
-Deno.test('buildSingleBlockCar writes a temp CAR and removes it', async () => {
-  const dir = await Deno.makeTempDir();
+test('buildSingleBlockCar writes a temp CAR and removes it', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'haven-sbcar-test-'));
   try {
-    const path = `${dir}/audio.mp3`;
-    await Deno.writeFile(path, new TextEncoder().encode('fake mp3 bytes'));
+    const path = join(dir, 'audio.mp3');
+    await writeFile(path, new TextEncoder().encode('fake mp3 bytes'));
     assert(await shouldPackSingleBlock(path));
 
     const { carPath, rootCid } = await buildSingleBlockCar(path);
     assert(rootCid.startsWith('bafk'));
-    assert((await Deno.stat(carPath)).size > 0);
+    assert((await stat(carPath)).size > 0);
     await removeSingleBlockCar(carPath);
-    await assertRejects(() => Deno.stat(carPath), Deno.errors.NotFound);
+    await assert.rejects(() => stat(carPath), { code: 'ENOENT' });
   } finally {
-    await Deno.remove(dir, { recursive: true });
+    await rm(dir, { recursive: true, force: true });
   }
 });
 
-Deno.test('oversize files are rejected (fall back to chunked builder)', async () => {
-  const dir = await Deno.makeTempDir();
+test('oversize files are rejected (fall back to chunked builder)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'haven-sbcar-test-'));
   try {
-    const path = `${dir}/big.bin`;
-    await Deno.writeFile(path, new Uint8Array(8));
+    const path = join(dir, 'big.bin');
+    await writeFile(path, new Uint8Array(8));
     // Sparse-extend past the threshold without writing 32 MiB.
-    await Deno.truncate(path, SINGLE_BLOCK_THRESHOLD_BYTES + 1);
-    assertEquals(await shouldPackSingleBlock(path), false);
-    await assertRejects(() => buildSingleBlockCar(path), Error);
+    await truncate(path, SINGLE_BLOCK_THRESHOLD_BYTES + 1);
+    assert.equal(await shouldPackSingleBlock(path), false);
+    await assert.rejects(() => buildSingleBlockCar(path), Error);
   } finally {
-    await Deno.remove(dir, { recursive: true });
+    await rm(dir, { recursive: true, force: true });
   }
 });
 
-Deno.test('missing path is not single-block eligible', async () => {
-  assertEquals(await shouldPackSingleBlock('/nonexistent/haven-xyz-123'), false);
+test('missing path is not single-block eligible', async () => {
+  assert.equal(await shouldPackSingleBlock('/nonexistent/haven-xyz-123'), false);
 });
 
-Deno.test('openSingleBlockCarStream matches packSingleBlockCar byte-for-byte with bounded chunks', async () => {
-  const dir = await Deno.makeTempDir();
+test('openSingleBlockCarStream matches packSingleBlockCar byte-for-byte with bounded chunks', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'haven-sbcar-test-'));
   try {
-    const path = `${dir}/streamed.bin`;
+    const path = join(dir, 'streamed.bin');
     const data = new Uint8Array(600_000);
     fillPseudoRandom(data, 0xabcdef01);
-    await Deno.writeFile(path, data);
+    await writeFile(path, data);
 
     const { digest, size } = await hashFileSha256(path, 64 * 1024);
-    assertEquals(size, data.length);
+    assert.equal(size, data.length);
     const { prefix, rootCid, carByteLength } = buildSingleBlockCarPrefix(digest, size);
     const packed = await packSingleBlockCar(data);
-    assertEquals(rootCid, packed.rootCid);
-    assertEquals(carByteLength, packed.carBytes.length);
+    assert.equal(rootCid, packed.rootCid);
+    assert.equal(carByteLength, packed.carBytes.length);
 
     const { stream, close } = openSingleBlockCarStream(path, prefix, {
       chunkSize: 64 * 1024,
@@ -191,7 +191,7 @@ Deno.test('openSingleBlockCarStream matches packSingleBlockCar byte-for-byte wit
         total += value.byteLength;
         if (value.byteLength > maxChunk) maxChunk = value.byteLength;
       }
-      assertEquals(total, carByteLength);
+      assert.equal(total, carByteLength);
       assert(maxChunk <= 64 * 1024, `expected chunk <= 64 KiB, got ${maxChunk}`);
       assert(chunks.length > 2, 'expected multiple chunks');
       const merged = new Uint8Array(total);
@@ -200,11 +200,11 @@ Deno.test('openSingleBlockCarStream matches packSingleBlockCar byte-for-byte wit
         merged.set(c, off);
         off += c.byteLength;
       }
-      assertEquals(merged, packed.carBytes);
+      assert.deepEqual(merged, packed.carBytes);
     } finally {
       close();
     }
   } finally {
-    await Deno.remove(dir, { recursive: true });
+    await rm(dir, { recursive: true, force: true });
   }
 });

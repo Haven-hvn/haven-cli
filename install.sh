@@ -73,6 +73,44 @@ check_pip() {
     print_success "Found pip"
 }
 
+check_node() {
+    print_info "Checking Node.js installation..."
+
+    if ! command -v node &> /dev/null; then
+        print_error "Node.js is not installed. Please install Node.js >= 22.6.0 (Node 22 LTS recommended)."
+        exit 1
+    fi
+
+    NODE_VERSION=$(node --version 2>&1 | sed 's/^v//')
+    NODE_MAJOR=$(echo "$NODE_VERSION" | cut -d. -f1)
+    NODE_MINOR=$(echo "$NODE_VERSION" | cut -d. -f2)
+
+    print_info "Found Node.js v$NODE_VERSION"
+
+    if [ "$NODE_MAJOR" -lt 22 ] || ([ "$NODE_MAJOR" -eq 22 ] && [ "$NODE_MINOR" -lt 6 ]); then
+        print_error "Node.js >= 22.6.0 is required (found v$NODE_VERSION)."
+        exit 1
+    fi
+
+    if ! command -v npm &> /dev/null; then
+        print_error "npm is not installed. Please install npm alongside Node.js."
+        exit 1
+    fi
+
+    print_success "Node.js version check passed"
+}
+
+install_js_services() {
+    if [ -d "js-services" ] && [ -f "js-services/package.json" ]; then
+        print_info "Installing JS runtime dependencies (npm ci in js-services/)..."
+        ( cd js-services && npm ci --omit=dev ) || {
+            print_error "Failed to install JS runtime dependencies in js-services/"
+            exit 1
+        }
+        print_success "JS runtime dependencies installed"
+    fi
+}
+
 # B16: PyPI wheels for the native `vetkd_py` extension stop at Python 3.13.
 # On Python 3.14+ there is no prebuilt wheel, so a plain `pip install` fails.
 # When installing from a local checkout, build vetkd_py from source with
@@ -185,7 +223,9 @@ main() {
     
     check_python
     check_pip
+    check_node
     check_vetkd_py
+    install_js_services
     install_package
     check_installation
     print_usage

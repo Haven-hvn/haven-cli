@@ -250,8 +250,8 @@ disabled_plugins = []
 # ============================================================================
 
 [js_runtime]
-# JavaScript runtime to use: "deno", "node", or null for auto-detect
-runtime = "deno"
+# JavaScript runtime to use: "node" (Node.js >= 22.6.0 required)
+runtime = "node"
 
 # Path to JS services directory (empty for default)
 services_path = ""

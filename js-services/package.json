@@ -1,10 +1,16 @@
 {
   "name": "js-services",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "Haven CLI Node.js JSON-RPC bridge for Synapse SDK",
+  "type": "module",
+  "main": "main.ts",
+  "engines": {
+    "node": ">=22.6.0"
+  },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node --experimental-strip-types main.ts",
+    "dev": "node --experimental-strip-types --watch main.ts",
+    "test": "node --experimental-strip-types --test *_test.ts"
   },
   "keywords": [],
   "author": "",

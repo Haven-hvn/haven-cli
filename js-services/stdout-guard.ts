@@ -1,8 +1,8 @@
 /**
  * stdout guard.
  *
- * The Python bridge speaks JSON-RPC over the Deno subprocess's stdout: it reads
- * stdout line-by-line and parses each line as JSON. Deno's `console.log`,
+ * The Python bridge speaks JSON-RPC over the Node.js subprocess's stdout: it reads
+ * stdout line-by-line and parses each line as JSON. Node's `console.log`,
  * `console.info` and `console.debug` all write to *stdout*, and several
  * dependencies (ipfs-car, filecoin-pin, the Synapse SDK, ...) log through them.
  * During a large upload that is thousands of non-JSON lines; the bridge has to
@@ -14,8 +14,19 @@
  * other module so the override is installed first.
  */
 
+import process from 'node:process';
+
 const encoder = new TextEncoder();
 let writeChain: Promise<void> = Promise.resolve();
+
+function writeStdoutChunk(bytes: Uint8Array): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    process.stdout.write(bytes, (err?: Error | null) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
 
 /**
  * Write one JSON-RPC message to stdout, serialized so messages can never
@@ -24,8 +35,7 @@ let writeChain: Promise<void> = Promise.resolve();
 export function writeRpc(message: string): void {
   const bytes = encoder.encode(message + '\n');
   writeChain = writeChain
-    .then(() => Deno.stdout.write(bytes))
-    .then(() => undefined)
+    .then(() => writeStdoutChunk(bytes))
     .catch((err) => {
       // Never throw from here: we may be inside an SDK callback.
       console.error('[haven-js] stdout write failed:', err);

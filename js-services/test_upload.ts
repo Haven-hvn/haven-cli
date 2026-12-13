@@ -1,12 +1,15 @@
+import { unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createSynapseWrapper } from './synapse-wrapper.ts';
 
 const wrapper = createSynapseWrapper();
 
 // Create a small test file
-const testFile = '/tmp/test_upload_' + Date.now() + '.bin';
+const testFile = join(tmpdir(), 'test_upload_' + Date.now() + '.bin');
 const testData = new Uint8Array(1024 * 10); // 10KB
 crypto.getRandomValues(testData);
-await Deno.writeFile(testFile, testData);
+await writeFile(testFile, testData);
 
 console.error('Testing Synapse upload with file:', testFile);
 
@@ -33,9 +36,10 @@ try {
   console.error('Done!');
   
   // Cleanup
-  await Deno.remove(testFile);
+  await unlink(testFile);
 } catch (e) {
-  console.error('ERROR:', e.message);
-  if (e.stack) console.error('Stack:', e.stack);
-  try { await Deno.remove(testFile); } catch {}
+  const err = e instanceof Error ? e : new Error(String(e));
+  console.error('ERROR:', err.message);
+  if (err.stack) console.error('Stack:', err.stack);
+  try { await unlink(testFile); } catch {}
 }

@@ -1,8 +1,8 @@
 /**
- * Browser Environment Shim for Deno.
+ * Browser Environment Shim for Node.js.
  *
  * Provides minimal browser API stubs required by browser-dependent SDKs
- * (primarily Synapse) to function in a Deno environment.
+ * (primarily Synapse) to function in a Node.js environment.
  *
  * This shim creates fake implementations of:
  * - window object
@@ -10,15 +10,10 @@
  * - sessionStorage
  * - document (minimal)
  * - navigator
- * - crypto (uses Deno's crypto)
+ * - crypto (uses Node's Web Crypto)
  */
 
-// Deno type declaration for TypeScript
-declare const Deno: {
-  build: {
-    os: string;
-  };
-};
+import process from 'node:process';
 
 // ============================================================================
 // Storage Shim
@@ -100,10 +95,10 @@ const documentShim = {
 // ============================================================================
 
 const navigatorShim = {
-  userAgent: 'Haven-CLI/1.0 (Deno)',
+  userAgent: 'Haven-CLI/1.0 (Node.js)',
   platform: (() => {
     try {
-      return typeof Deno !== 'undefined' ? Deno.build.os : 'unknown';
+      return typeof process !== 'undefined' ? process.platform : 'unknown';
     } catch {
       return 'unknown';
     }
@@ -196,25 +191,25 @@ const windowShim = {
   // History
   history: historyShim,
 
-  // Crypto (use Deno's crypto)
+  // Crypto (use global Web Crypto)
   crypto: globalThis.crypto,
 
   // Console
   console: globalThis.console,
 
-  // Timers (use Deno's)
+  // Timers (use global timers)
   setTimeout: globalThis.setTimeout,
   clearTimeout: globalThis.clearTimeout,
   setInterval: globalThis.setInterval,
   clearInterval: globalThis.clearInterval,
 
-  // Fetch (use Deno's)
+  // Fetch (use global fetch)
   fetch: globalThis.fetch,
   Request: globalThis.Request,
   Response: globalThis.Response,
   Headers: globalThis.Headers,
 
-  // URL (use Deno's)
+  // URL (use global URL)
   URL: globalThis.URL,
   URLSearchParams: globalThis.URLSearchParams,
 
@@ -300,7 +295,11 @@ export function installBrowserShim(): void {
   }
 
   if (typeof g.navigator === 'undefined' || !g.navigator) {
-    g.navigator = navigatorShim;
+    try {
+      g.navigator = navigatorShim;
+    } catch {
+      // Node 21+ defines globalThis.navigator as a getter-only property
+    }
   }
 
   if (typeof g.localStorage === 'undefined') {

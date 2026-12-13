@@ -20,6 +20,7 @@ try {
   await wrapper.disconnect();
   console.error('Done!');
 } catch (e) {
-  console.error('ERROR:', e.message);
-  console.error('Stack:', e.stack);
+  const err = e instanceof Error ? e : new Error(String(e));
+  console.error('ERROR:', err.message);
+  console.error('Stack:', err.stack);
 }

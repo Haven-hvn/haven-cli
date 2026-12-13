@@ -7,7 +7,7 @@ the Synapse SDK. It:
 3. Records the CID and transaction details
 
 The step uses the JS Runtime Bridge to communicate with the
-Synapse SDK running in a Deno subprocess.
+Synapse SDK running in a Node.js subprocess.
 
 The step is conditional and can be skipped via the upload_enabled option.
 
@@ -163,7 +163,7 @@ class UploadStep(ConditionalStep):
     transaction confirmation.
     
     The upload is performed via the JS Runtime Bridge, which
-    communicates with the Synapse SDK running in a Deno subprocess.
+    communicates with the Synapse SDK running in a Node.js subprocess.
     
     Emits:
         - UPLOAD_REQUESTED event when starting
@@ -474,7 +474,7 @@ class UploadStep(ConditionalStep):
         
         # Create progress callback
         async def on_progress(stage: str, percent: int, bytes_uploaded: int = 0, total_bytes: int = 0) -> None:
-            # The Deno wrapper emits `uploading_retry` at the start of every
+            # The JS wrapper emits `uploading_retry` at the start of every
             # retry attempt so we reset the speed/byte window — without this,
             # a previously-completed attempt's bytes inflate the apparent
             # throughput of the retry.
@@ -568,7 +568,7 @@ class UploadStep(ConditionalStep):
         def handle_progress(params: dict) -> None:
             """Handle progress notifications from JS runtime.
 
-            The Deno-side `synapse.upload` RPC forwards every SynapseUploadProgress
+            The Node-side `synapse.upload` RPC forwards every SynapseUploadProgress
             object verbatim. We funnel it through the same ``on_progress``
             coroutine used by the in-process callback so the UploadJob row
             (and therefore the TUI speed graph) sees byte-level updates,

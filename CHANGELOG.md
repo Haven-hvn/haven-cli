@@ -7,6 +7,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Changed
+- **js-runtime**: migrate `js-services/` and Python JS runtime discovery from
+  Deno to Node.js (`>= 22.6.0`, `--experimental-strip-types`), eliminating the
+  Deno `supportsStreamingFetchBody()` false negative (`FilOzone/synapse-sdk#1218`)
+  that buffered full CAR pieces in RAM before PUT and caused OOM kills on
+  memory-constrained hosts. Removed `js-services/deno.json`, ported all
+  `js-services/*.ts` and `*_test.ts` modules from `Deno.*` / `npm:` specifiers
+  to Node built-ins (`node:fs`, `node:stream`, `node:process`, `node:test`),
+  and updated `Dockerfile`, `install.sh`, and `haven_cli.js_runtime.discovery`
+  to require Node.js 22.6+ and `js-services/node_modules`.
 - **deps**: upgrade the js-services Synapse stack — `@filoz/synapse-sdk`
   3.0.1 → 3.2.0, `@filoz/synapse-core` 0.11.1 → 0.13.1, `filecoin-pin`
   2.3.0 (deno.json) / 2.4.0 (package.json) → 3.0.0 in both `deno.json` and

@@ -1,7 +1,7 @@
 """
 JS Runtime Bridge.
 
-Manages the Deno/Node subprocess that runs browser-dependent SDKs
+Manages the Node.js subprocess that runs JavaScript/TypeScript SDKs
 with a browser environment shim.
 """
 
@@ -82,8 +82,8 @@ class JSRuntimeBridge:
     """
     Bridge to the JavaScript runtime subprocess.
     
-    Manages lifecycle and communication with a Deno subprocess that
-    provides browser SDK functionality.
+    Manages lifecycle and communication with a Node.js subprocess that
+    provides Synapse SDK functionality.
     
     Example:
         async with JSRuntimeBridge(config) as bridge:
@@ -409,7 +409,13 @@ class JSRuntimeBridge:
             # Default to js-services directory relative to this package
             services_path = Path(__file__).parent.parent.parent / "js-services"
         
-        entry_point = services_path / "main.ts"
+        entry_point = (services_path / "main.ts").resolve()
+        node_modules_dir = services_path / "node_modules"
+        if not node_modules_dir.is_dir():
+            raise RuntimeError(
+                f"JS dependencies are missing at {node_modules_dir}. "
+                f"Run 'npm ci' inside {services_path} before starting Haven."
+            )
         
         # Build command
         args = get_runtime_args(runtime, entry_point, self._config.debug)
@@ -432,13 +438,14 @@ class JSRuntimeBridge:
         
         logger.debug(f"Starting JS runtime: {' '.join(args)}")
         
-        # Start process with environment variables
-        # Always pass env dict to ensure subprocess receives the filtered environment
+        # Start process with environment variables and cwd=services_path so
+        # Node ESM resolution finds js-services/package.json and node_modules/.
         self._process = await asyncio.create_subprocess_exec(
             *args,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            cwd=str(services_path),
             env=env
         )
         

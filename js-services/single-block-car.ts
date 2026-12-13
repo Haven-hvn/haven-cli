@@ -17,7 +17,10 @@
  * piece limits) and rely on readers that reassemble multi-block CARs.
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { open, stat, unlink, type FileHandle } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { CID } from 'multiformats/cid';
 
 /** Files at or under this size pack as one raw block. */
@@ -50,13 +53,13 @@ export interface SingleBlockCarPrefix {
 
 /** True when the file at *filePath* qualifies for single-block packing. */
 export async function shouldPackSingleBlock(filePath: string): Promise<boolean> {
-  let stat: Deno.FileInfo;
+  let st;
   try {
-    stat = await Deno.stat(filePath);
+    st = await stat(filePath);
   } catch {
     return false;
   }
-  return stat.isFile && stat.size <= SINGLE_BLOCK_THRESHOLD_BYTES;
+  return st.isFile() && st.size <= SINGLE_BLOCK_THRESHOLD_BYTES;
 }
 
 /** Unsigned LEB128 (varint) encoding used by CARv1 length prefixes. */
@@ -77,33 +80,29 @@ export function encodeVarint(value: number): Uint8Array {
 
 /**
  * Stream a file through SHA-256 without buffering it in RAM.
- * Verifies the streamed byte count matches `Deno.stat(filePath).size`.
+ * Verifies the streamed byte count matches `fs.stat(filePath).size`.
  */
 export async function hashFileSha256(
   filePath: string,
   chunkSize = DEFAULT_STREAM_CHUNK_BYTES,
 ): Promise<FileSha256Result> {
-  const st = await Deno.stat(filePath);
-  if (!st.isFile) {
+  const st = await stat(filePath);
+  if (!st.isFile()) {
     throw new Error(`hashFileSha256: not a regular file: ${filePath}`);
   }
   const hash = createHash('sha256');
-  const file = await Deno.open(filePath, { read: true });
+  const file = await open(filePath, 'r');
   const buf = new Uint8Array(chunkSize);
   let size = 0;
   try {
     while (true) {
-      const n = await file.read(buf);
-      if (n === null) break;
-      hash.update(buf.subarray(0, n));
-      size += n;
+      const { bytesRead } = await file.read(buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      hash.update(buf.subarray(0, bytesRead));
+      size += bytesRead;
     }
   } finally {
-    try {
-      file.close();
-    } catch {
-      // ignore close errors
-    }
+    await file.close().catch(() => {});
   }
   if (size !== st.size) {
     throw new Error(
@@ -181,7 +180,7 @@ export function openSingleBlockCarStream(
   const chunkSize = opts?.chunkSize ?? DEFAULT_STREAM_CHUNK_BYTES;
   let prefixSent = false;
   let dataBytesStreamed = 0;
-  let file: Deno.FsFile | null = null;
+  let file: FileHandle | null = null;
   let closed = false;
 
   const close = (): void => {
@@ -190,11 +189,7 @@ export function openSingleBlockCarStream(
     if (file !== null) {
       const f = file;
       file = null;
-      try {
-        f.close();
-      } catch {
-        // ignore close errors
-      }
+      f.close().catch(() => {});
     }
   };
 
@@ -207,11 +202,11 @@ export function openSingleBlockCarStream(
       }
       try {
         if (file === null) {
-          file = await Deno.open(filePath, { read: true });
+          file = await open(filePath, 'r');
         }
         const chunk = new Uint8Array(chunkSize);
-        const n = await file.read(chunk);
-        if (n === null) {
+        const { bytesRead } = await file.read(chunk, 0, chunk.length, null);
+        if (bytesRead === 0) {
           if (opts?.expectedDataLength !== undefined && dataBytesStreamed !== opts.expectedDataLength) {
             const err = new Error(
               `openSingleBlockCarStream: file ${filePath} changed size during upload ` +
@@ -224,8 +219,8 @@ export function openSingleBlockCarStream(
           close();
           controller.close();
         } else {
-          dataBytesStreamed += n;
-          controller.enqueue(n === chunk.length ? chunk : chunk.subarray(0, n));
+          dataBytesStreamed += bytesRead;
+          controller.enqueue(bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead));
         }
       } catch (err) {
         close();
@@ -263,30 +258,30 @@ export async function packSingleBlockCar(
  * (callers must fall back to the chunked UnixFS builder in that case).
  */
 export async function buildSingleBlockCar(filePath: string): Promise<SingleBlockCarResult> {
-  const stat = await Deno.stat(filePath);
-  if (!stat.isFile) {
+  const st = await stat(filePath);
+  if (!st.isFile()) {
     throw new Error(`buildSingleBlockCar: not a regular file: ${filePath}`);
   }
-  if (stat.size > SINGLE_BLOCK_THRESHOLD_BYTES) {
+  if (st.size > SINGLE_BLOCK_THRESHOLD_BYTES) {
     throw new Error(
-      `buildSingleBlockCar: ${stat.size} B exceeds single-block threshold ` +
+      `buildSingleBlockCar: ${st.size} B exceeds single-block threshold ` +
         `${SINGLE_BLOCK_THRESHOLD_BYTES} B: ${filePath}`,
     );
   }
   const { digest, size } = await hashFileSha256(filePath);
   const { prefix, rootCid } = buildSingleBlockCarPrefix(digest, size);
-  const carPath = await Deno.makeTempFile({ prefix: 'haven-single-block-', suffix: '.car' });
-  const out = await Deno.open(carPath, { write: true, create: true, truncate: true });
-  const src = await Deno.open(filePath, { read: true });
+  const carPath = join(tmpdir(), `haven-single-block-${randomUUID()}.car`);
+  const out = await open(carPath, 'w');
+  const src = await open(filePath, 'r');
   try {
     await writeAll(out, prefix);
     const buf = new Uint8Array(DEFAULT_STREAM_CHUNK_BYTES);
     let copied = 0;
     while (true) {
-      const n = await src.read(buf);
-      if (n === null) break;
-      await writeAll(out, buf.subarray(0, n));
-      copied += n;
+      const { bytesRead } = await src.read(buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      await writeAll(out, buf.subarray(0, bytesRead));
+      copied += bytesRead;
     }
     if (copied !== size) {
       throw new Error(
@@ -294,39 +289,31 @@ export async function buildSingleBlockCar(filePath: string): Promise<SingleBlock
       );
     }
   } catch (error) {
-    try {
-      out.close();
-    } catch {
-      /* ignore */
-    }
-    await Deno.remove(carPath).catch(() => {});
+    await out.close().catch(() => {});
+    await unlink(carPath).catch(() => {});
     throw error;
   } finally {
-    try {
-      src.close();
-    } catch {
-      /* ignore */
-    }
-    try {
-      out.close();
-    } catch {
-      /* ignore */
-    }
+    await src.close().catch(() => {});
+    await out.close().catch(() => {});
   }
   return { carPath, rootCid };
 }
 
-async function writeAll(file: Deno.FsFile, bytes: Uint8Array): Promise<void> {
+async function writeAll(file: FileHandle, bytes: Uint8Array): Promise<void> {
   let written = 0;
   while (written < bytes.length) {
-    written += await file.write(bytes.subarray(written));
+    const { bytesWritten } = await file.write(bytes, written, bytes.length - written);
+    if (bytesWritten <= 0) {
+      throw new Error('writeAll: failed to write bytes');
+    }
+    written += bytesWritten;
   }
 }
 
 /** Delete a temp CAR created by {@link buildSingleBlockCar}; never throws. */
 export async function removeSingleBlockCar(carPath: string): Promise<void> {
   try {
-    await Deno.remove(carPath);
+    await unlink(carPath);
   } catch {
     // Ignore cleanup errors (matches UnixFS builder cleanup semantics).
   }

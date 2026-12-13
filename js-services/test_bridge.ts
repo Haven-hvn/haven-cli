@@ -1,4 +1,5 @@
 // Test the JSON-RPC bridge like Python does
+import process from 'node:process';
 import { createSynapseWrapper } from './synapse-wrapper.ts';
 
 // Simulate JSON-RPC protocol
@@ -17,16 +18,13 @@ console.log(JSON.stringify({ jsonrpc: "2.0", method: "ready", params: { version:
 
 // Read stdin for commands
 const decoder = new TextDecoder();
-const reader = Deno.stdin.readable.getReader();
 let buffer = '';
 
 let synapseWrapper: ReturnType<typeof createSynapseWrapper> | null = null;
 
-while (true) {
-  const { value, done } = await reader.read();
-  if (done) break;
-  
-  buffer += decoder.decode(value, { stream: true });
+for await (const chunk of process.stdin) {
+  const bytes = typeof chunk === 'string' ? new TextEncoder().encode(chunk) : chunk;
+  buffer += decoder.decode(bytes, { stream: true });
   
   let newlineIndex;
   while ((newlineIndex = buffer.indexOf('\n')) !== -1) {
@@ -59,11 +57,12 @@ while (true) {
       } else if (req.method === 'shutdown') {
         if (synapseWrapper) await synapseWrapper.disconnect();
         sendResponse(req.id, { status: 'shutting_down' });
-        Deno.exit(0);
+        process.exit(0);
       }
     } catch (e) {
-      console.error('[bridge] Error:', e.message);
-      sendError(requestId++, -32000, e.message);
+      const message = e instanceof Error ? e.message : String(e);
+      console.error('[bridge] Error:', message);
+      sendError(requestId++, -32000, message);
     }
   }
 }

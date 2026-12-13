@@ -97,21 +97,15 @@ def test_pillow_13_resampling_lanczos() -> None:
     assert resized.size == (16, 16)
 
 
-def test_js_services_synapse_core_is_pinned_to_0_11() -> None:
-    """The JS bridge must build against synapse-core 0.11.0.
-
-    ``filecoin-pin`` 2.x still depends on ``@filoz/synapse-core@^0.10.0``, so
-    npm/Deno install a nested 0.10.3 for the SDK/filecoin-pin runtime path.
-    The direct pin (used by ``synapse-wrapper.ts`` and ``probe_providers.ts``)
-    must stay on 0.11.0 until filecoin-pin publishes a compatible release.
-    """
+def test_js_services_synapse_core_is_pinned_to_0_13_1() -> None:
+    """The JS bridge must build against synapse-core 0.13.1 under Node.js."""
     js_services = _REPO / "js-services"
     package = json.loads((js_services / "package.json").read_text())
-    deno = json.loads((js_services / "deno.json").read_text())
     lock = json.loads((js_services / "package-lock.json").read_text())
 
-    assert package["dependencies"]["@filoz/synapse-core"] == "0.11.0"
-    assert deno["imports"]["@filoz/synapse-core"] == "npm:@filoz/synapse-core@0.11.0"
+    assert not (js_services / "deno.json").exists(), "deno.json must be removed after Node migration"
+    assert package["type"] == "module"
+    assert package["dependencies"]["@filoz/synapse-core"] == "0.13.1"
     assert (
-        lock["packages"]["node_modules/@filoz/synapse-core"]["version"] == "0.11.0"
+        lock["packages"]["node_modules/@filoz/synapse-core"]["version"] == "0.13.1"
     ), "package-lock.json top-level synapse-core pin is stale"
