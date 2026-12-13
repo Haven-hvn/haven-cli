@@ -176,7 +176,7 @@ class JobExecutor:
                     """
                     if res.success:
                         self._mark_source_known(job.plugin_name, src.source_id)
-                        await self._enqueue_result(res, job, src, plugin=plugin)
+                        await self._enqueue_result(res, job, src)
                         return 1
                     logger.warning(
                         f"Failed to archive {src.source_id}: {res.error}"
@@ -354,38 +354,14 @@ class JobExecutor:
             return sources
         
         if action == OnSuccessAction.ARCHIVE_NEW:
-            # Filter to only new sources using the persistent tracker.
-            # A known source whose video never reached sync (no Arkiv
-            # entity key) is not done: re-offer it so a failed pipeline
-            # is retried on a later cycle instead of wedging forever.
+            # Filter to only new sources using the persistent tracker
             return [
                 s for s in sources
                 if not self._source_tracker.is_known(plugin_name, s.source_id)
-                or not self._source_synced(s.source_id)
             ]
         
         return sources
     
-    def _source_synced(self, source_id: str) -> bool:
-        """True only if a video for this source has an Arkiv entity key.
-
-        Best-effort: any DB error falls back to treating the source as
-        synced (preserving the historical tracker-only behaviour).
-        """
-        try:
-            from haven_cli.database.connection import get_db_session
-            from haven_cli.database.models import Video
-            from sqlalchemy import select
-
-            with get_db_session() as session:
-                video = session.execute(
-                    select(Video).where(Video.plugin_source_id == source_id)
-                ).scalars().first()
-                return video is not None and bool(video.arkiv_entity_key)
-        except Exception as e:
-            logger.warning(f"Could not check sync state for {source_id}: {e}")
-            return True
-
     def _mark_source_known(self, plugin_name: str, source_id: str) -> None:
         """Mark a source as known (already archived).
         
@@ -443,7 +419,6 @@ class JobExecutor:
         result: ArchiveResult,
         job: RecurringJob,
         source: MediaSource,
-        plugin: Any = None,
     ) -> None:
         """Enqueue every file of an archive result.
 
@@ -467,9 +442,9 @@ class JobExecutor:
             if titles.get(str(path)):
                 per_file["title"] = titles[str(path)]
             if per_file:
-                await self._enqueue_to_pipeline(str(path), job, source, extra_options=per_file, plugin=plugin)
+                await self._enqueue_to_pipeline(str(path), job, source, extra_options=per_file)
             else:
-                await self._enqueue_to_pipeline(str(path), job, source, plugin=plugin)
+                await self._enqueue_to_pipeline(str(path), job, source)
 
     async def _enqueue_to_pipeline(
         self,
@@ -477,7 +452,6 @@ class JobExecutor:
         job: RecurringJob,
         source: MediaSource,
         extra_options: Optional[Dict[str, Any]] = None,
-        plugin: Any = None,
     ) -> None:
         """Enqueue archived content to the pipeline for processing.
         
@@ -538,7 +512,7 @@ class JobExecutor:
         # the done_callback logs the error. Strong-ref retained (see
         # __init__) so GC cannot collect it while pending.
         task = asyncio.create_task(
-            self._process_with_logging(context, job.job_id, plugin=plugin, source_id=source.source_id),
+            self._process_with_logging(context, job.job_id),
             name=f"pipeline-{job.job_id}",
         )
         self._active_tasks.add(task)
@@ -604,8 +578,6 @@ class JobExecutor:
         self,
         context: Any,  # PipelineContext
         job_id: UUID,
-        plugin: Any = None,
-        source_id: Optional[str] = None,
     ) -> None:
         """Process pipeline with error logging.
         
@@ -629,42 +601,8 @@ class JobExecutor:
                     )
             else:
                 logger.error(f"Pipeline failed: {result.error}")
-                await self._release_failed_source(context, plugin, source_id)
         except Exception as e:
             logger.error(f"Pipeline error for job {job_id}: {e}")
-            await self._release_failed_source(context, plugin, source_id)
-
-    async def _release_failed_source(
-        self,
-        context: Any,
-        plugin: Any = None,
-        source_id: Optional[str] = None,
-    ) -> None:
-        """Release consumed marks after a pipeline failure.
-
-        The source was marked known/seen when its download completed,
-        before the (fire-and-forget) pipeline ran. If the pipeline
-        fails, release both marks so the next scheduled cycle retries
-        the source — via the plugin's completed-download cache when
-        available — instead of wedging it forever.
-        """
-        options = getattr(context, "options", {}) or {}
-        plugin_name = options.get("plugin_name")
-        sid = source_id or options.get("source_id")
-        if not sid:
-            return
-        try:
-            if plugin_name:
-                self._source_tracker.remove(str(plugin_name), str(sid))
-            release = getattr(plugin, "release_infohash", None)
-            if release is not None:
-                await release(str(sid))
-            logger.info(
-                f"Released source {sid} after pipeline failure; "
-                "next scheduled cycle will retry it"
-            )
-        except Exception as e:
-            logger.warning(f"Could not release failed source {sid}: {e}")
     
     async def _save_execution(
         self,
