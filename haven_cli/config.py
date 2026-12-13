@@ -231,6 +231,11 @@ class PipelineConfig:
     # Note: Arkiv RPC is derived from blockchain.arkiv_network_mode (or network_mode)
     # Set blockchain.arkiv_rpc_override to override
     sync_enabled: bool = True
+    # Opt-in: encrypt the root CID into a gated `cid_gate` blob for the
+    # Arkiv payload instead of recording the piece CID in cleartext.
+    # Off by default — no operator config asked for this; enabling it
+    # requires the vetKD binding to actually work (see upload_step).
+    encrypt_cid_for_arkiv: bool = False
     arkiv_contract: Optional[str] = None
     
     # Processing
@@ -1369,6 +1374,7 @@ def _config_to_dict(config: HavenConfig, mask_secrets: bool = True) -> dict[str,
             "synapse_car_temp_dir": config.pipeline.synapse_car_temp_dir,
             "provider_health_interval": config.pipeline.provider_health_interval,
             "sync_enabled": config.pipeline.sync_enabled,
+            "encrypt_cid_for_arkiv": config.pipeline.encrypt_cid_for_arkiv,
             "cleanup_enabled": config.pipeline.cleanup_enabled,
             "speed_history_enabled": config.pipeline.speed_history_enabled,
             "arkiv_contract": config.pipeline.arkiv_contract,

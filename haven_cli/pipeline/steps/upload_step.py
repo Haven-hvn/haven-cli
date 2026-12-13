@@ -709,10 +709,22 @@ class UploadStep(ConditionalStep):
                         # Log but don't fail - video upload succeeded
                         logger.warning(f"Failed to upload VLM AI.json file: {e}")
             
-            # Encrypt CID for Arkiv sync (if encryption is enabled)
+            # Encrypt CID for Arkiv sync — opt-in only
+            # (`pipeline.encrypt_cid_for_arkiv`, default off). When off,
+            # sync records the piece CID in cleartext (see arkiv_sync
+            # gated payload) and no vetKD CID encryption is attempted.
             cid_encryption_metadata = None
             cid_encryption_result = None
-            if context.encryption_metadata and upload_result.get("root_cid"):
+            _encrypt_cid_opted_in = (
+                context.options.get("encrypt_cid_for_arkiv")
+                if "encrypt_cid_for_arkiv" in (context.options or {})
+                else self._config.get("encrypt_cid_for_arkiv", False)
+            )
+            if (
+                _encrypt_cid_opted_in
+                and context.encryption_metadata
+                and upload_result.get("root_cid")
+            ):
                 try:
                     cid_encryption_result = await self._encrypt_cid(
                         upload_result.get("root_cid"),

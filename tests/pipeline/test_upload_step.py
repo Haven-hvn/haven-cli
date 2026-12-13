@@ -422,7 +422,8 @@ class TestUploadStepProcess:
         video_file.write_bytes(b"test content")
         context = PipelineContext(
             source_path=video_file,
-            options={},
+            # CID encryption is opt-in; this test exercises the opted-in path
+            options={"encrypt_cid_for_arkiv": True},
             encryption_metadata=EncryptionMetadata(gate={"chain": "BaseMainnet"}),
         )
         mock_bridge = MagicMock()
