@@ -515,6 +515,9 @@ class BitTorrentPlugin(ArchiverPlugin):
             except Exception as e:
                 logger.warning(f"Could not load seen infohashes: {e}")
         
+        # Release seen marks for torrents downloaded but never synced.
+        await self._release_unfinished_seen()
+
         # Restore pending downloads from database
         if self._bt_config.enable_background_downloads:
             await self._restore_pending_downloads()
@@ -628,6 +631,87 @@ class BitTorrentPlugin(ArchiverPlugin):
                 f"Un-marked infohash {infohash} after failed download; "
                 "it will be re-discovered on the next cycle"
             )
+
+    async def release_infohash(self, infohash: str) -> None:
+        """Release a seen mark so a later cycle re-offers this torrent.
+
+        Called by the job executor when the pipeline fails after a
+        successful download/archive: the torrent is consumed only once
+        the whole pipeline (through sync) has succeeded. The completed
+        download record lets the retry reuse the cached file instead of
+        re-downloading.
+        """
+        await self._unmark_seen(infohash)
+
+    async def _release_unfinished_seen(self) -> None:
+        """Un-mark seen infohashes whose pipeline never reached sync.
+
+        Self-heals state wedged before pipeline-failure release existed:
+        a seen torrent with a video row that has no Arkiv entity key was
+        downloaded but never successfully synced, so re-offer it (the
+        completed-download cache path in ``archive()`` reuses the file).
+        """
+        if not self._seen_infohashes:
+            return
+        try:
+            def _find_unfinished():
+                with self._db_session_factory() as session:
+                    repos = RepositoryFactory(session)
+                    unfinished = []
+                    for infohash in self._seen_infohashes:
+                        video = None
+                        # Repository lacks a by-plugin-source-id lookup;
+                        # query the model directly.
+                        from haven_cli.database.models import Video
+                        from sqlalchemy import select
+                        video = session.execute(
+                            select(Video).where(
+                                Video.plugin_source_id == infohash
+                            )
+                        ).scalars().first()
+                        if video is not None and not video.arkiv_entity_key:
+                            unfinished.append(infohash)
+                    return unfinished
+
+            unfinished = await self._run_db_operation(_find_unfinished)
+        except Exception as e:
+            logger.warning(f"Could not reconcile seen infohashes with video sync state: {e}")
+            return
+        for infohash in unfinished or []:
+            self._seen_infohashes.discard(infohash)
+            logger.info(
+                f"Releasing seen infohash {infohash}: downloaded but pipeline "
+                "never synced; it will be retried on discovery"
+            )
+        if unfinished:
+            await self._persist_seen()
+
+    async def _cleanup_placeholder_files(self, rel_paths) -> None:
+        """Delete sparse placeholder files libtorrent created for a skip.
+
+        Metadata probing creates the torrent's files under the download
+        dir. For a skipped torrent they are never downloaded through
+        the pipeline, but the placeholders (and any fallocated space)
+        stay behind and eat disk budget needed by encryption uploads.
+        """
+        def _delete():
+            removed = 0
+            for rel in rel_paths or []:
+                path = (self._download_dir / rel)
+                try:
+                    if path.is_file():
+                        path.unlink()
+                        removed += 1
+                except OSError as e:
+                    logger.warning(f"Could not remove placeholder {path}: {e}")
+            return removed
+
+        try:
+            removed = await self._run_in_executor(_delete, timeout=10.0)
+            if removed:
+                logger.info(f"Removed {removed} placeholder file(s) for skipped torrent")
+        except Exception as e:
+            logger.warning(f"Placeholder cleanup failed: {e}")
 
     async def shutdown(self) -> None:
         """Shutdown the plugin and save state."""
@@ -1093,6 +1177,13 @@ class BitTorrentPlugin(ArchiverPlugin):
                             del self._active_downloads[infohash]
                     except Exception:
                         pass
+
+                # Remove sparse placeholder files created during metadata
+                # probing so skipped torrents cannot starve later steps
+                # (e.g. encryption) of disk space.
+                await self._cleanup_placeholder_files(
+                    [path for _, path, _ in all_video_files]
+                )
 
                 return ArchiveResult(
                     success=False,

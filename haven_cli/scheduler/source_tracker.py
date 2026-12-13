@@ -143,6 +143,22 @@ class SourceTracker:
         known = self.load(plugin_name)
         return [sid for sid in source_ids if sid not in known]
     
+    def remove(self, plugin_name: str, source_id: str) -> bool:
+        """Forget a known source so the next cycle can retry it.
+
+        Used when the downstream pipeline fails after a successful
+        archive: the download succeeded but processing did not, so the
+        source must not stay marked consumed forever.
+        """
+        known = self.load(plugin_name)
+        if source_id not in known:
+            return False
+        known.discard(source_id)
+        self._cache[plugin_name] = known
+        self._save(plugin_name)
+        logger.info(f"Removed known source {source_id} for plugin {plugin_name} (retry enabled)")
+        return True
+
     def clear(self, plugin_name: str) -> None:
         """Clear known sources for a plugin.
         
