@@ -203,7 +203,7 @@ function extractBalanceFromError(error: unknown): { available: bigint; required:
 // Filecoin upload size limits
 const MAX_UPLOAD_SIZE = 1_065_353_216; // ~1 GiB (hard limit from Synapse SDK)
 const MIN_UPLOAD_SIZE = 127; // Minimum size for PieceCIDv2 calculation
-const ENCRYPTION_OVERHEAD_FACTOR = 1.35; // Base64 encoding overhead (~35%)
+const ENCRYPTION_OVERHEAD_FACTOR = 1.001; // FEE binary STREAM: ~16B/260KB chunk + envelope (was 1.35 base64)
 const CAR_OVERHEAD_FACTOR = 1.01; // CAR file overhead (~1%)
 const SAFETY_MARGIN = 1.05; // Additional 5% safety margin
 

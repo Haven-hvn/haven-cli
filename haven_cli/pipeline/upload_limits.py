@@ -25,7 +25,7 @@ from typing import Dict
 # be read (installed wheel layout). Keep in sync with the wrapper.
 _FALLBACK: Dict[str, float] = {
     "MAX_UPLOAD_SIZE": 1_065_353_216,        # ~1 GiB, Synapse SDK hard limit
-    "ENCRYPTION_OVERHEAD_FACTOR": 1.35,      # base64 (~35%)
+    "ENCRYPTION_OVERHEAD_FACTOR": 1.001,     # FEE binary STREAM: ~16B/260KB chunk + envelope
     "CAR_OVERHEAD_FACTOR": 1.01,            # CAR framing (~1%)
     "SAFETY_MARGIN": 1.05,                  # extra 5%
 }
