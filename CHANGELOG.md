@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed
+- **deps**: upgrade the js-services Synapse stack — `@filoz/synapse-sdk`
+  3.0.1 → 3.2.0, `@filoz/synapse-core` 0.11.1 → 0.13.1, `filecoin-pin`
+  2.3.0 (deno.json) / 2.4.0 (package.json) → 3.0.0 in both `deno.json` and
+  `package.json`. npm/deno `overrides` force filecoin-pin's nested
+  `synapse-core ^0.12` / `synapse-sdk ^3.1` onto the single 0.13.1 / 3.2.0.
+  Upstream breaking changes reviewed and not used here: core 0.12 removed
+  piece merkle/fr32/sizing exports, core 0.13 regenerated ABIs, filecoin-pin
+  3.0 encryption-v2. The wrapper's used APIs (`initializeSynapse`,
+  `executeUpload`, `checkUploadReadiness`, payments funding/planning,
+  unixfs CAR builder, `tryFrom`/`downloadStream`/resolvers, SP/chains) are
+  unchanged in the new versions.
+
 ### Removed
 - **TUI**: removed the broken Terminal User Interface — the `haven_tui`
   package, `haven_cli/tui`, the `haven tui` command, the `haven-tui`
