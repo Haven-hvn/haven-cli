@@ -876,29 +876,19 @@ class BitTorrentPlugin(ArchiverPlugin):
         
         # Check if already archived
         if infohash in self._archived_torrents:
+            logger.info(f"Torrent {infohash} already archived")
             archived_info = self._archived_torrents[infohash]
             cached_paths = archived_info.get("output_paths") or (
                 [archived_info["output_path"]] if archived_info.get("output_path") else []
             )
-            if not cached_paths or not all(
-                Path(p).is_file() and Path(p).stat().st_size > 0 for p in cached_paths
-            ):
-                logger.warning(
-                    f"Torrent {infohash} cached as archived but file(s) missing "
-                    f"on disk: {cached_paths}; re-downloading"
-                )
-                self._archived_torrents.pop(infohash, None)
-                cached_paths = None
-            else:
-                logger.info(f"Torrent {infohash} already archived")
-                metadata = self._result_metadata(source, cached_paths,
-                                                 archived_info.get("output_titles"))
-                return ArchiveResult(
-                    success=True,
-                    output_path=cached_paths[0] if cached_paths else "",
-                    file_size=archived_info.get("file_size", 0),
-                    metadata={"already_archived": True, **metadata},
-                )
+            metadata = self._result_metadata(source, cached_paths,
+                                             archived_info.get("output_titles"))
+            return ArchiveResult(
+                success=True,
+                output_path=cached_paths[0] if cached_paths else "",
+                file_size=archived_info.get("file_size", 0),
+                metadata={"already_archived": True, **metadata},
+            )
         
         if not self._session:
             return ArchiveResult(
@@ -911,26 +901,18 @@ class BitTorrentPlugin(ArchiverPlugin):
             existing = await self._get_download_from_db(infohash)
             if existing:
                 if existing["status"] == "completed":
+                    logger.info(f"Torrent {infohash} already completed")
                     cached_paths = existing.get("output_paths") or (
                         [existing["output_path"]] if existing.get("output_path") else []
                     )
-                    if not cached_paths or not all(
-                        Path(p).is_file() and Path(p).stat().st_size > 0 for p in cached_paths
-                    ):
-                        logger.warning(
-                            f"Torrent {infohash} marked completed in DB but "
-                            f"file(s) missing on disk: {cached_paths}; re-downloading"
-                        )
-                    else:
-                        logger.info(f"Torrent {infohash} already completed")
-                        metadata = self._result_metadata(source, cached_paths,
-                                                         existing.get("output_titles"))
-                        return ArchiveResult(
-                            success=True,
-                            output_path=cached_paths[0] if cached_paths else "",
-                            file_size=existing.get("downloaded_size", 0),
-                            metadata={"already_archived": True, **metadata},
-                        )
+                    metadata = self._result_metadata(source, cached_paths,
+                                                     existing.get("output_titles"))
+                    return ArchiveResult(
+                        success=True,
+                        output_path=cached_paths[0] if cached_paths else "",
+                        file_size=existing.get("downloaded_size", 0),
+                        metadata={"already_archived": True, **metadata},
+                    )
                 elif existing["status"] in ["downloading", "paused"]:
                     logger.info(f"Resuming existing download for {infohash}")
                     return await self._resume_download(existing, source)
