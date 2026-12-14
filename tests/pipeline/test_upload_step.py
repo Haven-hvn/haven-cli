@@ -451,6 +451,41 @@ class TestUploadStepProcess:
         assert calls.index("_update_database") < calls.index("_encrypt_cid")
 
     @pytest.mark.asyncio
+    async def test_process_encrypt_cid_opted_in_via_nested_pipeline_config(self, tmp_path):
+        """Flattened config nests the flag under "pipeline"; step must honor it.
+
+        Regression: daemon config is ``{"pipeline": {"encrypt_cid_for_arkiv": True}}``
+        and scheduler contexts omit the option, so a top-level-only lookup
+        silently skipped CID encryption (no cid_gate on Arkiv).
+        """
+        step = UploadStep(config={"pipeline": {"encrypt_cid_for_arkiv": True}})
+        video_file = tmp_path / "test.mp4"
+        video_file.write_bytes(b"test content")
+        context = PipelineContext(
+            source_path=video_file,
+            options={},
+            encryption_metadata=EncryptionMetadata(gate={"chain": "BaseMainnet"}),
+        )
+        mock_bridge = MagicMock()
+        mock_bridge.on_notification = MagicMock(return_value=MagicMock())
+        manager = MagicMock()
+        manager.attach_mock(AsyncMock(return_value={
+            "root_cid": "bafybeigtest123", "piece_cid": PIECE,
+        }), "_upload_to_filecoin")
+        manager.attach_mock(
+            AsyncMock(side_effect=RuntimeError("encrypt boom")), "_encrypt_cid")
+        manager.attach_mock(AsyncMock(), "_update_database")
+
+        with patch.object(step, "_get_js_bridge", AsyncMock(return_value=mock_bridge)):
+            with patch.object(step, "_upload_to_filecoin", manager._upload_to_filecoin):
+                with patch.object(step, "_encrypt_cid", manager._encrypt_cid):
+                    with patch.object(step, "_update_database", manager._update_database):
+                        result = await step.process(context)
+
+        assert result.success is True
+        manager._encrypt_cid.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_process_transient_error_retry(self, tmp_path):
         """Test retry on transient error."""
         step = UploadStep()

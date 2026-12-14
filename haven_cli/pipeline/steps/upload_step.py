@@ -715,10 +715,20 @@ class UploadStep(ConditionalStep):
             # gated payload) and no vetKD CID encryption is attempted.
             cid_encryption_metadata = None
             cid_encryption_result = None
+            # The flattened config nests this under "pipeline" (see
+            # config.get_config_dict); the scheduler path may omit it from
+            # context.options entirely. Check all three spellings so the
+            # daemon path doesn't silently skip an opted-in encryption.
+            _pipeline_cfg = self._config.get("pipeline") or {}
+            if not isinstance(_pipeline_cfg, dict):
+                _pipeline_cfg = {}
             _encrypt_cid_opted_in = (
                 context.options.get("encrypt_cid_for_arkiv")
                 if "encrypt_cid_for_arkiv" in (context.options or {})
-                else self._config.get("encrypt_cid_for_arkiv", False)
+                else self._config.get(
+                    "encrypt_cid_for_arkiv",
+                    _pipeline_cfg.get("encrypt_cid_for_arkiv", False),
+                )
             )
             if (
                 _encrypt_cid_opted_in
