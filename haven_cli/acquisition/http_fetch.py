@@ -24,7 +24,7 @@ import httpx
 from haven_cli.media.filetype import detect_mime, extension_for_mime, mime_from_extension
 from haven_cli.services.url_safety import UnsafeURLError, check_fetch_target, describe_url
 
-DEFAULT_USER_AGENT = "haven-cli/1.0 (+https://github.com/Haven-hvn/haven-cli)"
+DEFAULT_USER_AGENT = "haven-cli/1.0 (+https://github.com/openfilebot/haven-cli)"
 _CHUNK = 256 * 1024
 
 
