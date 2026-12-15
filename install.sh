@@ -1,6 +1,6 @@
 #!/bin/bash
 # Quick install script for Haven CLI
-# Usage: curl -fsSL https://raw.githubusercontent.com/haven/haven-cli/main/install.sh | bash
+# Usage: curl -fsSL https://raw.githubusercontent.com/openfilebot/haven-cli/main/install.sh | bash
 
 set -e
 
@@ -211,7 +211,7 @@ print_usage() {
     echo "  haven run                # Start the daemon"
     echo ""
     echo "Documentation:"
-    echo "  https://github.com/haven/haven-cli#readme"
+    echo "  https://github.com/openfilebot/haven-cli#readme"
     echo ""
 }
 

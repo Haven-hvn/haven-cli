@@ -1,6 +1,6 @@
 [Unit]
 Description=Haven CLI seeder daemon
-Documentation=https://github.com/haven-cli/haven-cli
+Documentation=https://github.com/openfilebot/haven-cli
 # The daemon is the initial seed for the popularity-driven repin model.
 # It must come back automatically after any crash (kill -9 of the daemon
 # PID or of the JS bridge PID). See docs/PRIORITIZED_PLAN.md item 1 (B7).

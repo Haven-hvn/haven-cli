@@ -101,7 +101,7 @@ pip install haven-cli
 ### From Source
 
 ```bash
-git clone https://github.com/haven/haven-cli
+git clone https://github.com/openfilebot/haven-cli
 cd haven-cli
 pip install -e .
 ```
@@ -109,7 +109,7 @@ pip install -e .
 ### Development Installation
 
 ```bash
-git clone https://github.com/haven/haven-cli
+git clone https://github.com/openfilebot/haven-cli
 cd haven-cli
 pip install -e ".[dev]"
 ```
@@ -237,8 +237,8 @@ Contributions are welcome! Please see our [Contributing Guide](CONTRIBUTING.md) 
 ## Support
 
 - 📖 [Documentation](docs/)
-- 🐛 [Issue Tracker](https://github.com/haven/haven-cli/issues)
-- 💬 [Discussions](https://github.com/haven/haven-cli/discussions)
+- 🐛 [Issue Tracker](https://github.com/openfilebot/haven-cli/issues)
+- 💬 [Discussions](https://github.com/openfilebot/haven-cli/discussions)
 
 
 ## Useful links

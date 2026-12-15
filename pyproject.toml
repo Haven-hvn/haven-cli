@@ -95,9 +95,9 @@ dev = [
 haven = "haven_cli.main:app"
 
 [project.urls]
-Documentation = "https://github.com/haven/haven-cli#readme"
-Issues = "https://github.com/haven/haven-cli/issues"
-Source = "https://github.com/haven/haven-cli"
+Documentation = "https://github.com/openfilebot/haven-cli#readme"
+Issues = "https://github.com/openfilebot/haven-cli/issues"
+Source = "https://github.com/openfilebot/haven-cli"
 
 [tool.hatch.build.targets.wheel]
 packages = ["haven_cli"]
