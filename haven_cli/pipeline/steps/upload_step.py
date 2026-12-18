@@ -1398,9 +1398,11 @@ class UploadStep(ConditionalStep):
             logger.warning(
                 "FOC upload degraded but retrievable: %s/%s range-capable "
                 "copies (complete=%s); accepting as uploaded and "
-                "continuing to Arkiv sync with IPFS cid %s",
+                "continuing to Arkiv sync with IPFS cid %s "
+                "(failedAttempts=%s)",
                 foc.range_capable_copy_count, foc.target_copies or foc.copy_count,
-                foc.complete, foc.ipfs_cid)
+                foc.complete, foc.ipfs_cid,
+                [dict(a) for a in foc.failed_attempts])
         logger.info(
             "FOC commit verified: piece_cid=%s copies=%s data_set_id=%s provider=%s owner=%s",
             foc.piece_cid,

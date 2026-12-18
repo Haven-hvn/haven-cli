@@ -122,6 +122,26 @@ def test_replication_fields_reported():
     assert result.degraded is True
 
 
+def test_failed_attempts_cause_surfaced_for_caller_classification():
+    # synapse-sdk preserves failedAttempts[].cause so callers can separate
+    # timeouts from other commit errors; wrapper serializes it as text.
+    foc = verify_foc_upload_js_result({
+        "cid": "bafy1", "pieceCid": PIECE, "complete": False, "targetCopies": 15,
+        "copies": [{"dataSetId": "1", "providerId": "2", "rangeCapable": True}],
+        "failedAttempts": [
+            {"providerId": "4", "role": "secondary", "error": "Commit failed",
+             "cause": "Error: timeout after 30s"},
+            {"providerId": "5", "role": "secondary", "error": "Commit failed",
+             "cause": "Error: connection refused"},
+            {"providerId": "9", "role": "secondary", "error": "Commit failed"},
+        ],
+    })
+    assert [a.get("providerId") for a in foc.failed_attempts] == ["4", "5", "9"]
+    timeouts = [a for a in foc.failed_attempts if "timeout" in str(a.get("cause", ""))]
+    assert [a["providerId"] for a in timeouts] == ["4"]
+    assert foc.failed_attempts[2].get("cause") is None  # older SDK: no cause
+
+
 def test_below_min_copies_is_degraded_not_failed():
     # Existing replication contract: >=1 proven copy is an accepted
     # thin seed; min_copies marks degradation, it is not a hard floor.

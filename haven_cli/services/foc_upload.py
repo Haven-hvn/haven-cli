@@ -38,6 +38,9 @@ class FocUploadVerification:
     target_copies: int = 0
     committed_copies: int = 0
     failed_providers: tuple[str, ...] = ()
+    # Per-provider failed attempts incl. SDK-preserved ``cause`` (timeout vs
+    # refused vs other commit errors); empty on older SDKs without ``cause``.
+    failed_attempts: tuple[Mapping[str, Any], ...] = ()
     degraded: bool = False
     ipfs_cid: str = ""
     outcome: str = "proven"  # proven | degraded (failed raises)
@@ -179,6 +182,10 @@ def verify_foc_upload_js_result(
         ),
         failed_providers=tuple(
             str(p) for p in (result.get("failedProviders") or [])
+        ),
+        failed_attempts=tuple(
+            c for c in (result.get("failedAttempts") or [])
+            if isinstance(c, Mapping)
         ),
         degraded=degraded,
         outcome="degraded" if degraded else "proven",

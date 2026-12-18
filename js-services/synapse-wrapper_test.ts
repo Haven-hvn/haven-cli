@@ -20,6 +20,7 @@ import {
   parseProviderIds,
   partitionProviders,
   mergeUploadResults,
+  serializeFailedAttempts,
   synapseCopies,
   synapseExcludeProviderIds,
   synapseMinCopies,
@@ -103,6 +104,20 @@ test('mergeUploadResults merges copies over one shared CAR', () => {
   assert.equal((merged.copies ?? []).length, 2);
   assert.equal((merged.failedAttempts ?? []).length, 1);
   assert.equal(merged.complete, true);
+});
+
+test('serializeFailedAttempts preserves cause as JSON-safe text', () => {
+  const rows = serializeFailedAttempts([
+    { providerId: 4n, role: 'secondary', error: 'Commit failed', cause: new Error('timeout after 30s'), explicit: true },
+    { providerId: '7', role: 'primary', error: 'Commit failed', cause: 'connection refused' },
+    { providerId: 9n, role: 'secondary', error: 'Commit failed' },
+    null,
+  ]);
+  assert.deepEqual(rows[0], { providerId: '4', role: 'secondary', error: 'Commit failed', cause: 'Error: timeout after 30s', explicit: true });
+  assert.equal(rows[1].cause, 'connection refused');
+  assert.equal(rows[2].cause, undefined); // older SDK without cause
+  assert.deepEqual(JSON.parse(JSON.stringify(rows)), rows);
+  assert.deepEqual(serializeFailedAttempts(undefined), []);
 });
 
 test('filecoinWithCdnEnabled defaults true unless env disables', () => {

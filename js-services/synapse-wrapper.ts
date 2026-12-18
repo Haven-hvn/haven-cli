@@ -10,6 +10,7 @@ import type {
   SynapseConnectResult,
   SynapseUploadParams,
   SynapseUploadResult,
+  SynapseFailedAttempt,
   SynapseUploadProgress,
   SynapseStatusParams,
   SynapseStatusResult,
@@ -593,6 +594,27 @@ export function partitionProviders<T>(ids: T[], batchCount: number): T[][] {
   const groups: T[][] = [];
   for (let i = 0; i < ids.length; i += size) groups.push(ids.slice(i, i + size));
   return groups;
+}
+
+/** Serialize `failedAttempts` (incl. SDK-preserved `cause`) to JSON-safe rows. */
+export function serializeFailedAttempts(failedAttempts: unknown): SynapseFailedAttempt[] {
+  if (!Array.isArray(failedAttempts)) return [];
+  return failedAttempts.map((raw) => {
+    const row = (raw ?? {}) as Record<string, unknown>;
+    const cause = row.cause;
+    const causeText = cause instanceof Error ? `${cause.name}: ${cause.message}`
+      : typeof cause === 'string' ? cause
+      : cause != null && typeof cause === 'object' && typeof (cause as { message?: unknown }).message === 'string'
+        ? String((cause as { message: string }).message)
+        : undefined;
+    return {
+      ...(row.providerId != null ? { providerId: String(row.providerId) } : {}),
+      ...(row.role != null ? { role: String(row.role) } : {}),
+      ...(row.error != null ? { error: String(row.error) } : {}),
+      ...(causeText ? { cause: causeText } : {}),
+      ...(typeof row.explicit === 'boolean' ? { explicit: row.explicit } : {}),
+    };
+  });
 }
 
 /** Merge per-batch upload results over one shared CAR into one result. */
@@ -1327,6 +1349,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
           .filter((id) => !copies.some((c) =>
             String((c as unknown as Record<string, unknown>).providerId ?? '') === id)),
         nonPublicProviders: nonPublicFromBatches,
+        failedAttempts: serializeFailedAttempts(uploadResult.failedAttempts),
         distinctProviderCount,
         rangeCapableCopyCount,
         copies: copies.map((copy, index) => {
@@ -1515,8 +1538,12 @@ class SynapseWrapperImpl implements SynapseWrapper {
               });
             }
           },
+          // IPNI is eventual and only a single best-effort boolean in
+          // filecoin-pin (not per-provider); haven verifies retrievability
+          // asynchronously (retrievability sink + 206 re-probes), so do not
+          // let indexer lag fail an otherwise committed upload.
           ipniValidation: {
-            enabled: true,
+            enabled: false,
           },
         });
         

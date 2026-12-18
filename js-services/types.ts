@@ -79,6 +79,15 @@ export interface SynapseUploadCopy {
   rangeCapable?: boolean;
 }
 
+export interface SynapseFailedAttempt {
+  providerId?: string;
+  role?: string;
+  error?: string;
+  /** Underlying commit error (synapse-sdk `failedAttempts[].cause`), serialized to text. Absent on SDKs that do not preserve it. */
+  cause?: string;
+  explicit?: boolean;
+}
+
 export interface SynapseUploadResult {
   cid: string;
   pieceCid: string;
@@ -95,6 +104,7 @@ export interface SynapseUploadResult {
   targetCopies?: number;
   committedCopies?: number;
   failedProviders?: string[];
+  failedAttempts?: SynapseFailedAttempt[];
   /** Providers classified non-public (auth-gated) during this upload. */
   nonPublicProviders?: string[];
   dataSetId?: string;
